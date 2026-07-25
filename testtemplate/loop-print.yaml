@@ -44,7 +44,7 @@ spec:
         env:
           - name: TZ
             value: Asia/Shanghai
-        image: yangtu/cix:0.1.1
+        image: yangtu/cix:0.1.2
         imagePullPolicy: IfNotPresent
         command: [sh, -eux]
         source: |

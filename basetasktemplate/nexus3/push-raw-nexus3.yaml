@@ -1,0 +1,217 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: push-raw-nexus3
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: push-raw-nexus3
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "语言无关的通用原始制品上传模板：读取共享 PVC 上的构建产物（go 二进制 / jar / 前端 dist 等），用 curl --upload-file 上传到 nexus3 的 raw 仓库，计算 sha256/size 后回传制品信息到 pipeline-server。回传逻辑内嵌在脚本末尾，保证上传成功才回传的原子性。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: push-raw-nexus3
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  # 声明本模板依赖的卷。
+  # 说明：当父 Workflow 通过 templateRef 调用本模板时，Argo 不会自动带入这里的 volumes，
+  #       父 Workflow 需在自身的 spec.volumes 中声明同名卷（shared-data）。
+  #       这里保留声明是为了：1) 文档化依赖；2) 支持以 workflowTemplateRef 整体引用或独立测试。
+  volumes:
+    # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 600
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            description: "Argo Workflow name（制品回传关联流水线运行用）"
+          - name: app-name
+            description: "应用名称，如 go-web-demo"
+          - name: env
+            description: "环境标识（dev/test/prod）"
+          - name: git-branch
+            description: "构建时的 git 分支"
+          - name: git-commit-id
+            description: "构建时的 commit id（或 revision 标识）"
+          - name: build-artifact-path
+            description: "制品在 PVC 上的绝对路径，如 /shared-data/artifact/go-web-demo/20260724.master.a1b2c3d/go-web-demo"
+          - name: nexus-raw-base-url
+            default: "http://192.168.10.134:8081"
+            description: "nexus3 web 端口（raw 仓库 REST API 基址）"
+          - name: nexus-raw-repo
+            description: "nexus3 raw 仓库名（不同语言可不同，如 raw-go / raw-java）"
+          - name: nexus-raw-repo-path
+            description: "仓库内相对路径（如 go-web-demo/20260724.master.a1b2c3d）"
+          - name: nexus-credential-secret
+            default: "nexus-credentials"
+            description: "存放 nexus 账号密码的 Secret 名（含 username/password 两个 key）"
+          - name: curl-image
+            default: "yangtu/cix:0.1.2"
+            description: "提供 curl + jq + sha256sum + stat 的镜像；需包含 sh（cix 基于 alpine，已装 coreutils/jq/curl 等）"
+      outputs:
+        parameters:
+          - name: artifact-url
+            valueFrom:
+              path: /tmp/artifact-url
+          - name: artifact-sha256
+            valueFrom:
+              path: /tmp/artifact-sha256
+          - name: artifact-size
+            valueFrom:
+              path: /tmp/artifact-size
+      script:
+        resources:
+          requests:
+            cpu: "0.1"
+            memory: "128Mi"
+          limits:
+            cpu: "0.3"
+            memory: "256Mi"
+        volumeMounts:
+          # 共享存储：读取上游产出的原始制品（本节点只读消费）。
+          - mountPath: /shared-data/
+            name: shared-data
+        env:
+          - name: TZ
+            value: Asia/Shanghai
+          # nexus 账号密码走 Secret（与 push-image-nexus3 用 secretKeyRef 管理凭据的做法一致）。
+          - name: NEXUS_USERNAME
+            valueFrom:
+              secretKeyRef:
+                name: "{{inputs.parameters.nexus-credential-secret}}"
+                key: username
+          - name: NEXUS_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: "{{inputs.parameters.nexus-credential-secret}}"
+                key: password
+        envFrom:
+          # pipeline-server 后端地址（PIPELINE_SERVER_URL），用于制品信息回传。
+          - configMapRef:
+              name: pipeline-server-config
+        image: "{{inputs.parameters.curl-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ sh ]
+        source: |
+          set -eu
+
+          # ---------- 颜色（自包含，不依赖外部 configMap；Argo UI 会渲染 ANSI）----------
+          C_Y='\033[1;33m'; C_R='\033[1;31m'; C_OFF='\033[0m'
+          info()  { printf "${C_Y} [Info] %s${C_OFF}\n"  "$*"; }
+          error() { printf "${C_R} [Error] %s${C_OFF}\n" "$*"; }
+
+          # ---------- 错误码（集中定义，语义与 push-image-nexus3 保持一致）----------
+          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（制品不存在、账号缺失等）
+          readonly EXIT_EXTERNAL_ERROR=170   # 外部依赖错误（nexus 不可达 / 回传失败等）
+
+          # ---------- 入参 -> shell 变量 ----------
+          artifact_path="{{inputs.parameters.build-artifact-path}}"
+          nexus_base_url="{{inputs.parameters.nexus-raw-base-url}}"
+          repo="{{inputs.parameters.nexus-raw-repo}}"
+          repo_path="{{inputs.parameters.nexus-raw-repo-path}}"
+
+          curl --version
+
+          # ---------- 1. 校验制品文件 ----------
+          if [ ! -f "$artifact_path" ]; then
+            error "制品文件不存在: $artifact_path（请确认上游构建任务是否成功产出）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          if [ -z "${NEXUS_USERNAME:-}" ] || [ -z "${NEXUS_PASSWORD:-}" ]; then
+            error "nexus 账号/密码为空，请检查 Secret（默认 nexus-credentials，含 username/password 两个 key）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          if [ -z "${PIPELINE_SERVER_URL:-}" ]; then
+            error "PIPELINE_SERVER_URL 为空，请检查 ConfigMap（pipeline-server-config）"
+            exit "$EXIT_USER_ERROR"
+          fi
+
+          filename=$(basename "$artifact_path")
+          # stat 兼容 Linux(-c) 和 macOS(-f)，容器内通常为 Linux
+          size=$(stat -c %s "$artifact_path" 2>/dev/null || stat -f %z "$artifact_path")
+          info "待上传制品: $artifact_path（${size} bytes）"
+
+          # ---------- 2. 上传到 nexus3 raw 仓库 ----------
+          # nexus3 3.x raw 仓库原生支持 PUT（curl --upload-file），无需额外插件。
+          target_url="${nexus_base_url}/repository/${repo}/${repo_path}/${filename}"
+          info "上传制品到 nexus3: ${target_url}"
+
+          if ! curl -sf --retry 3 --retry-max-time 60 --retry-all-errors \
+              -u "${NEXUS_USERNAME}:${NEXUS_PASSWORD}" \
+              --upload-file "$artifact_path" \
+              "$target_url"; then
+            error "制品上传失败: ${target_url}，常见原因：1) nexus3 不可达；2) 账号/密码错误；3) raw 仓库不存在或无写权限"
+            exit "$EXIT_EXTERNAL_ERROR"
+          fi
+
+          info "制品上传成功"
+
+          # ---------- 3. 计算 sha256 ----------
+          sha256=$(sha256sum "$artifact_path" | awk '{print $1}')
+
+          # ---------- 4. 回传制品信息到 pipeline-server ----------
+          info "回传制品信息到 pipeline-server..."
+
+          data=$(jq -n \
+            --arg appName "{{inputs.parameters.app-name}}" \
+            --arg name "$filename" \
+            --arg type "RAW" \
+            --arg gitBranch "{{inputs.parameters.git-branch}}" \
+            --arg commitId "{{inputs.parameters.git-commit-id}}" \
+            --arg env "{{inputs.parameters.env}}" \
+            --arg buildTime "$(date +%Y-%m-%dT%H:%M:%S+08:00)" \
+            --arg pipelineRunName "{{inputs.parameters.pipeline-run-name}}" \
+            --arg repo "$repo" \
+            --arg repoPath "${repo_path}/${filename}" \
+            --arg url "$target_url" \
+            --argjson size "$size" \
+            --arg sha256 "$sha256" \
+            '{
+              appName: $appName,
+              name: $name,
+              type: $type,
+              gitBranch: $gitBranch,
+              commitId: $commitId,
+              env: $env,
+              buildTime: $buildTime,
+              pipelineRunName: $pipelineRunName,
+              artifactRepository: $repo,
+              artifactRepositoryPath: $repoPath,
+              artifactUrl: $url,
+              size: $size,
+              sha256: $sha256
+            }')
+
+          info "回传入参: ${data}"
+
+          res=$(curl -sf --retry 3 --retry-max-time 60 --retry-all-errors \
+            --request POST \
+            --url "${PIPELINE_SERVER_URL}/artifact/upload" \
+            --header 'Content-Type: application/json; charset=utf-8' \
+            --data "$data")
+
+          info "回传出参: ${res}"
+
+          code=$(echo "${res}" | jq -r '.code')
+          if [ "${code}" != "200" ]; then
+            error "制品信息回传失败: ${res}"
+            exit "$EXIT_EXTERNAL_ERROR"
+          fi
+
+          info "制品信息回传成功"
+
+          # ---------- 5. 出参 ----------
+          echo -n "$target_url" > /tmp/artifact-url
+          echo -n "$sha256" > /tmp/artifact-sha256
+          echo -n "$size" > /tmp/artifact-size
+          info "push-raw-nexus3 完成，制品: ${target_url}（sha256: ${sha256}）"

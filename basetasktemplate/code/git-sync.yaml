@@ -128,7 +128,7 @@ spec:
             value: Asia/Shanghai
         # 基础镜像：yangtu/cix（基于 alpine，预装 git/rsync/openssh/curl 等；已加装 coreutils=GNU date、util-linux=flock -w）
         # 国内拉取 Docker Hub 可能需要加速器，或在 worker 预加载后改 imagePullPolicy: Never
-        image: "yangtu/cix:0.1.1"
+        image: "yangtu/cix:0.1.2"
         imagePullPolicy: IfNotPresent
         command: [ sh ]
         source: |

@@ -107,6 +107,35 @@ spec:
                 - name: build-go-image
                   value: "{{workflow.parameters.build-go-image}}"
 
+          # ============ 2.5 上传原始制品到 nexus3 + 回传后端 ============
+          # 与 go-build-image 并行（都依赖 go-build），互不阻塞。
+          - name: push-raw-nexus3
+            depends: go-build
+            templateRef:
+              name: push-raw-nexus3
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                - name: env
+                  value: "{{workflow.parameters.env}}"
+                - name: git-branch
+                  value: "{{workflow.parameters.git-branch}}"
+                - name: git-commit-id
+                  value: "{{tasks.git-sync.outputs.parameters.git-commit-id}}"
+                # 原始二进制路径：go-build 产出的绝对路径（PVC 上）
+                - name: build-artifact-path
+                  value: "{{tasks.go-build.outputs.parameters.build-artifact-path}}"
+                # nexus3 raw 仓库名（Go 语言用 raw-go）
+                - name: nexus-raw-repo
+                  value: "raw-hosted"
+                # 仓库内路径：app-name（脚本会自动拼上文件名=revision，避免路径重复）
+                - name: nexus-raw-repo-path
+                  value: "{{workflow.parameters.app-name}}"
+
           # ============ 3. 打包运行镜像（buildkitd，导出 docker tar）============
           - name: go-build-image
             depends: go-build
@@ -146,10 +175,22 @@ spec:
                 # tag 与 go-build-image 保持一致，保证 tar 内 ref 与推送目标同名。
                 - name: nexus-image-tag
                   value: "{{tasks.git-sync.outputs.parameters.build-artifact-name}}"
+                # ===== 制品回传所需参数 =====
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                - name: env
+                  value: "{{workflow.parameters.env}}"
+                - name: git-branch
+                  value: "{{workflow.parameters.git-branch}}"
+                - name: git-commit-id
+                  value: "{{tasks.git-sync.outputs.parameters.git-commit-id}}"
 
           # ============ 5. 部署到 k8s（直调 API + SSA + rollout 轮询）============
+          # 同时依赖 push-image-nexus3 和 push-raw-nexus3，确保部署前镜像和原始制品都已上传回传完成。
           - name: go-k8s-deploy-via-api
-            depends: push-image-nexus3
+            depends: push-image-nexus3 && push-raw-nexus3
             templateRef:
               name: go-k8s-deploy-via-api
               template: entrypoint

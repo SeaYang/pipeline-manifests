@@ -53,8 +53,20 @@ spec:
             default: "nexus-credentials"
             description: "存放 nexus 账号密码的 Secret 名（见下方 envFrom secretKeyRef）；默认 nexus-credentials"
           - name: skopeo-image
-            default: "quay.io/skopeo/stable:v1.19.0"
-            description: "skopeo 客户端镜像；国内建议预加载后改 imagePullPolicy: Never；镜像需提供 sh 与 skopeo"
+            default: "yangtu/cix:0.1.2"
+#            default: "192.168.10.134:8082/cix:skopeotest"
+            description: "提供 skopeo + jq + curl 的镜像（cix 基于 alpine，已装 skopeo/jq/curl/coreutils 等）；国内建议预加载后改 imagePullPolicy: Never"
+          # ===== 制品回传所需入参（pipeline-server 制品管理）=====
+          - name: pipeline-run-name
+            description: "Argo Workflow name（制品回传关联流水线运行用）"
+          - name: app-name
+            description: "应用名称，如 go-web-demo"
+          - name: env
+            description: "环境标识（dev/test/prod）"
+          - name: git-branch
+            description: "构建时的 git 分支"
+          - name: git-commit-id
+            description: "构建时的 commit id（或 revision 标识）"
       outputs:
         parameters:
           - name: nexus-image-ref
@@ -90,6 +102,10 @@ spec:
               secretKeyRef:
                 name: "{{inputs.parameters.nexus-credential-secret}}"
                 key: password
+        # pipeline-server 后端地址（PIPELINE_SERVER_URL），用于镜像制品信息回传。
+        envFrom:
+          - configMapRef:
+              name: pipeline-server-config
         image: "{{inputs.parameters.skopeo-image}}"
         imagePullPolicy: IfNotPresent
         command: [ sh ]
@@ -156,4 +172,68 @@ spec:
 
           echo -n "$target_ref" > /tmp/nexus-image-ref
           echo -n "${digest:-unknown}" > /tmp/nexus-image-digest
+
+          # ---------- 5. 回传镜像制品信息到 pipeline-server ----------
+          # 推送成功后回传，保证推送成功才回传的原子性。
+          if [ -n "${PIPELINE_SERVER_URL:-}" ]; then
+            info "回传镜像制品信息到 pipeline-server..."
+
+            # 查询镜像大小（字节），查询失败不阻断（推送已成功）
+            image_size=$(skopeo inspect \
+                --format '{{.Size}}' \
+                --creds "${NEXUS_USERNAME}:${NEXUS_PASSWORD}" \
+                ${tls_opt} \
+                "docker://${target_ref}" 2>/dev/null || echo "0")
+
+            data=$(jq -n \
+              --arg appName "{{inputs.parameters.app-name}}" \
+              --arg name "{{inputs.parameters.nexus-repo-name}}" \
+              --arg type "IMAGE" \
+              --arg gitBranch "{{inputs.parameters.git-branch}}" \
+              --arg commitId "{{inputs.parameters.git-commit-id}}" \
+              --arg env "{{inputs.parameters.env}}" \
+              --arg buildTime "$(date +%Y-%m-%dT%H:%M:%S+08:00)" \
+              --arg pipelineRunName "{{inputs.parameters.pipeline-run-name}}" \
+              --arg repo "{{inputs.parameters.nexus-docker-registry}}" \
+              --arg repoPath "{{inputs.parameters.nexus-repo-name}}" \
+              --arg url "$target_ref" \
+              --argjson size "$image_size" \
+              --arg sha256 "${digest:-unknown}" \
+              '{
+                appName: $appName,
+                name: $name,
+                type: $type,
+                gitBranch: $gitBranch,
+                commitId: $commitId,
+                env: $env,
+                buildTime: $buildTime,
+                pipelineRunName: $pipelineRunName,
+                artifactRepository: $repo,
+                artifactRepositoryPath: $repoPath,
+                artifactUrl: $url,
+                size: $size,
+                sha256: $sha256
+              }')
+
+            info "回传入参: ${data}"
+
+            res=$(curl -sf --retry 3 --retry-max-time 60 --retry-all-errors \
+              --request POST \
+              --url "${PIPELINE_SERVER_URL}/artifact/upload" \
+              --header 'Content-Type: application/json; charset=utf-8' \
+              --data "$data")
+
+            info "回传出参: ${res}"
+
+            code=$(echo "${res}" | jq -r '.code')
+            if [ "${code}" != "200" ]; then
+              error "镜像制品信息回传失败: ${res}"
+              exit "$EXIT_EXTERNAL_ERROR"
+            fi
+
+            info "镜像制品信息回传成功"
+          else
+            info "PIPELINE_SERVER_URL 未配置，跳过制品回传"
+          fi
+
           info "push-image-nexus3 完成，镜像: ${target_ref}（digest: ${digest:-unknown}）"

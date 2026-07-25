@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pipeline-server-config
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: pipeline-server-config
+    app.kubernetes.io/part-of: pipeline
+data:
+  # pipeline-server 后端地址（集群内访问）
+  # 各任务模板通过 envFrom.configMapRef: pipeline-server-config 注入此变量，
+  # 用于制品信息回传（curl POST /artifact/upload）。
+  PIPELINE_SERVER_URL: "http://192.168.10.1:9000"
