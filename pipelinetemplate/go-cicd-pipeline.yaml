@@ -132,9 +132,9 @@ spec:
                 # nexus3 raw 仓库名（Go 语言用 raw-go）
                 - name: nexus-raw-repo
                   value: "raw-hosted"
-                # 仓库内路径：app-name（脚本会自动拼上文件名=revision，避免路径重复）
+                # 仓库内路径：app-name/env（脚本会自动拼上文件名=revision，与镜像制品路径结构保持一致）
                 - name: nexus-raw-repo-path
-                  value: "{{workflow.parameters.app-name}}"
+                  value: "{{workflow.parameters.app-name}}/{{workflow.parameters.env}}"
 
           # ============ 3. 打包运行镜像（buildkitd，导出 docker tar）============
           - name: go-build-image
