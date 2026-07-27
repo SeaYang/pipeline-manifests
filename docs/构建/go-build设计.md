@@ -276,7 +276,7 @@ spec:
               - name: app-name
                 value: my-app
               - name: git-url
-                value: git@gitee.com:xxx/my-app.git
+                value: git@gitlab.com:xxx/my-app.git
               - name: git-branch
                 value: main
         - name: build

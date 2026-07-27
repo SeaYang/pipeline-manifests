@@ -201,7 +201,7 @@ c2f24dc6-5926-4037-8c64-bf56f078e303
 
 ### raw-hosted上传和拉取制品
 
-笔者搭建了一个简单的golang项目：https://gitee.com/awsomeyangtu/go-web-demo
+笔者搭建了一个简单的golang项目：https://gitlab.com/SeaYang2/go-web-demo
 
 笔者本地基于该项目构建了二进制，保存在仓库目录下bin目录中（注意，二进制文件没有纳入git版本管理），二进制文件名称为：server，如下图所示
 

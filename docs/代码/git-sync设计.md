@@ -24,7 +24,7 @@
 | --- | --- |
 | **接口精简** | 只暴露必要入参，缓存/锁/workspace 路径都有合理默认，零参即可用 |
 | **并发安全** | 用内核级 `flock` 做文件锁，从根本上消除竞态 |
-| **环境贴合** | 代码源统一 Gitee（国内访问顺畅）；制品仓库统一 Nexus3，普通制品与镜像端口差异显式建模 |
+| **环境贴合** | 代码源统一 GitLab；制品仓库统一 Nexus3，普通制品与镜像端口差异显式建模 |
 | **幂等可重试** | rsync 前先清空 workspace，保证同一次运行重试后代码与产物一致 |
 | **可观测** | 集中定义错误码、统一日志风格，便于上游区分错误类型 |
 | **自包含** | 不依赖外部 configMap，颜色内置，可独立运行 |
@@ -81,7 +81,7 @@ flowchart TD
 | Argo Workflows | v3.4.8，部署于 `argo` 命名空间 | [argo-workflows搭建](../../环境搭建/argo-workflows/v3.4.8.md) |
 | 共享 PVC | `nfs-pvc`（RWX），挂载到 `/shared-data` | [NFS PV/PVC 搭建](../存储/基于NFS的PV-PVC共享存储搭建.md) |
 | Nexus3 制品仓库 | 普通制品（raw-hosted 等）走 8081，镜像（docker-hosted）走 8082 | [nexus3搭建](../../环境搭建/制品仓库/nexus3搭建.md) |
-| Gitee SSH 凭据 | Secret `gitee-ssh-secret`，含私钥 + SSH config | [gitee-ssh-secret.yaml](../../secrets/gitee-ssh-secret.yaml) |
+| GitLab SSH 凭据 | Secret `gitlab-ssh-secret`，含私钥 + SSH config | [gitlab-ssh-secret.yaml](../../secrets/gitlab-ssh-secret.yaml) |
 | 基础镜像 | `yangtu/cix:0.1.0`（基于 alpine，预装 git/rsync/openssh/curl 等） | 见 4.1 |
 
 ### 4.1 基础镜像
@@ -101,7 +101,7 @@ flowchart TD
 | `app-name` | — | **是** | 应用唯一标识，作为缓存目录名、制品名、镜像 repo 路径的一部分 |
 | `env` | `none` | 否 | 环境标识（dev/test/prod 等），构成制品/镜像路径 |
 | `pipeline-run-name` | `{{workflow.name}}` | 否 | 本次运行名称，构建隔离的 workspace 子目录 |
-| `git-url` | — | **是** | Gitee 仓库 SSH URL，如 `git@gitee.com:xxx/yyy.git` |
+| `git-url` | — | **是** | GitLab 仓库 SSH URL，如 `git@gitlab.com:xxx/yyy.git` |
 | `git-branch` | — | **是** | 目标构建分支 |
 | `build-artifact-storage-repo` | `raw-hosted` | 否 | 普通制品仓库名（Nexus），如 raw-hosted、maven-hosted |
 | `build-image-storage-repo` | `docker-hosted` | 否 | 镜像仓库名（Nexus），固定 docker-hosted |
@@ -159,7 +159,7 @@ Nexus3 中不同制品类型走固定端口，这些端口是 nexus3 的约定�
 
 ```mermaid
 flowchart TD
-    A([开始]) --> B["配置 SSH 凭据 (gitee)"]
+    A([开始]) --> B["配置 SSH 凭据 (gitlab)"]
     B --> C["flock 获取文件锁 (最多等 60s)"]
 
     C --> D{"缓存存在且<br/>remote.url 匹配?"}
@@ -255,7 +255,7 @@ write_output "git-repo-path" "$git_repo_path"
 
 ### 8.8 SSH 凭据权限处理
 
-Gitee SSH 凭据以 Secret `gitee-ssh-secret` 形式注入。Secret 以 volume 挂载时文件权限默认是 0444，而 SSH 对私钥文件要求严格权限（否则报 `UNPROTECTED PRIVATE KEY FILE` 拒绝使用）。因此脚本先把挂载目录拷到 `/root/.ssh`，再 `chmod 700` 目录、`chmod -R 400` 文件，确保 SSH 能正常读取。
+GitLab SSH 凭据以 Secret `gitlab-ssh-secret` 形式注入。Secret 以 volume 挂载时文件权限默认是 0444，而 SSH 对私钥文件要求严格权限（否则报 `UNPROTECTED PRIVATE KEY FILE` 拒绝使用）。因此脚本先把挂载目录拷到 `/root/.ssh`，再 `chmod 700` 目录、`chmod -R 400` 文件，确保 SSH 能正常读取。
 
 ---
 
@@ -287,8 +287,8 @@ git 同步是轻量 IO 任务，0.5c/1Gi 上限已足够。
 kubectl apply -f pvc/nfs-pv.yaml
 kubectl apply -f pvc/nfs-pvc.yaml
 
-# 2. Gitee SSH 凭据 Secret（填入真实私钥后）
-kubectl apply -f secrets/gitee-ssh-secret.yaml
+# 2. GitLab SSH 凭据 Secret（填入真实私钥后）
+kubectl apply -f secrets/gitlab-ssh-secret.yaml
 
 # 3. 基础镜像 yangtu/cix:0.1.0（拉取或预加载，见 4.1）
 
@@ -298,7 +298,7 @@ kubectl apply -f basetasktemplate/code/git-sync.yaml -n argo
 
 ### 10.3 在父 Workflow 中调用
 
-> 注意：通过 `templateRef` 调用时，Argo **不会**带入本模板 `spec.volumes` 里声明的卷，父 Workflow 必须在自身 `spec.volumes` 中声明同名的 `shared-data`（PVC `nfs-pvc`）与 `gitee-ssh`（Secret `gitee-ssh-secret`）。
+> 注意：通过 `templateRef` 调用时，Argo **不会**带入本模板 `spec.volumes` 里声明的卷，父 Workflow 必须在自身 `spec.volumes` 中声明同名的 `shared-data`（PVC `nfs-pvc`）与 `gitlab-ssh`（Secret `gitlab-ssh-secret`）。
 
 ```yaml
 apiVersion: argoproj.io/v1alpha1
@@ -311,9 +311,9 @@ spec:
     - name: shared-data
       persistentVolumeClaim:
         claimName: nfs-pvc
-    - name: gitee-ssh
+    - name: gitlab-ssh
       secret:
-        secretName: gitee-ssh-secret
+        secretName: gitlab-ssh-secret
   templates:
     - name: main
       steps:
@@ -328,7 +328,7 @@ spec:
                 - name: env
                   value: prod
                 - name: git-url
-                  value: git@gitee.com:xxx/my-app.git
+                  value: git@gitlab.com:xxx/my-app.git
                 - name: git-branch
                   value: main
 ```
@@ -354,6 +354,6 @@ spec:
 - [nexus3搭建.md](../../环境搭建/制品仓库/nexus3搭建.md) — 制品仓库搭建
 - [argo-workflows搭建](../../环境搭建/argo-workflows/v3.4.8.md)
 - [k8s搭建](../../环境搭建/k8s/v1.23.3.md)
-- [gitee-ssh-secret.yaml](../../secrets/gitee-ssh-secret.yaml) — Gitee SSH 凭据
+- [gitlab-ssh-secret.yaml](../../secrets/gitlab-ssh-secret.yaml) — GitLab SSH 凭据
 - [yangtu/cix 镜像](https://hub.docker.com/repository/docker/yangtu/cix/general) — 基础镜像
 - 清单文件：[git-sync.yaml](../../basetasktemplate/code/git-sync.yaml)

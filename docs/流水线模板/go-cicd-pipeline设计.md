@@ -47,7 +47,7 @@ git-sync ──> go-build ──> go-build-image ──> push-image-nexus3 ─�
 ```mermaid
 flowchart TD
     PVC[("PVC: nfs-pvc<br/>RWX (NFS) / 挂载点 /shared-data")]
-    SEC[("Secret: gitee-ssh-secret<br/>/ 挂载点 /gitee-ssh")]
+    SEC[("Secret: gitlab-ssh-secret<br/>/ 挂载点 /gitlab-ssh)"]
 
     subgraph DAG["WorkflowTemplate: go-cicd-pipeline"]
         T1["git-sync<br/>拉源码 + 算 revision"]
@@ -93,7 +93,7 @@ flowchart TD
 | k8s 集群 | v1.23.3 | [k8s搭建](../../环境搭建/k8s/v1.23.3.md) |
 | Argo Workflows | v3.4.8（部署于 `argo` ns） | [argo-workflows搭建](../../环境搭建/argo-workflows/v3.4.8.md) |
 | 共享 PVC | `nfs-pvc`（RWX），挂载到 `/shared-data` | [NFS PV/PVC 搭建](../存储/基于NFS的PV-PVC共享存储搭建.md) |
-| Gitee SSH Secret | `gitee-ssh-secret`（git-sync 拉私有仓用） | `secrets/gitee-ssh-secret.yaml` |
+| GitLab SSH Secret | `gitlab-ssh-secret`（git-sync 拉私有仓用） | `secrets/gitlab-ssh-secret.yaml` |
 | Nexus3 | docker-hosted 仓库（HTTP 8082）+ 账号 | [nexus3搭建](../../环境搭建/制品仓库/nexus3搭建.md) |
 | Nexus 凭据 Secret | `nexus-credentials`（key: username/password，推送用） | 见 [镜像构建与推送设计](../构建/镜像构建与推送设计.md) |
 | imagePullSecret | `nexus-registry-credentials`（部署侧拉私有镜像用） | 见 [go-k8s-deploy-via-api设计](../部署/go-k8s-deploy-via-api设计.md) |
@@ -103,7 +103,7 @@ flowchart TD
 | 五个子任务模板 | 已 `kubectl apply` 到 `argo` ns | 见第十节 |
 | 构建镜像 | `golang:1.26.4-alpine`（自带 Go 工具链） | 国内建议预加载后改 `imagePullPolicy: Never` |
 
-> ⚠️ **卷声明必须由父流水线承担**：通过 `templateRef` 调用子任务时，Argo **不会**带入子模板 `spec.volumes` 里声明的卷。因此本模板在自身 `spec.volumes` 中声明了 `shared-data`（PVC `nfs-pvc`）和 `gitee-ssh`（Secret `gitee-ssh-secret`）两个同名卷。子模板里保留 volumes 声明仅为文档化与独立测试用。
+> ⚠️ **卷声明必须由父流水线承担**：通过 `templateRef` 调用子任务时，Argo **不会**带入子模板 `spec.volumes` 里声明的卷。因此本模板在自身 `spec.volumes` 中声明了 `shared-data`（PVC `nfs-pvc`）和 `gitlab-ssh`（Secret `gitlab-ssh-secret`）两个同名卷。子模板里保留 volumes 声明仅为文档化与独立测试用。
 
 ---
 
@@ -181,7 +181,7 @@ build-image-name = {artifact-repo-domain}:8082/{build-image-storage-repo}/{app-n
 | 参数 | 说明 |
 | --- | --- |
 | `app-name` | 应用唯一标识；构成 nexus 镜像 repo 路径，`deploy-name` 留空时还作为 Deployment 名（须 DNS-1123：小写字母/数字/`-`） |
-| `git-url` | Gitee 仓库 SSH URL，如 `git@gitee.com:xxx/yyy.git` |
+| `git-url` | GitLab 仓库 SSH URL，如 `git@gitlab.com:xxx/yyy.git` |
 | `git-branch` | 目标构建分支 |
 
 ### 7.2 可选（带默认）
@@ -272,8 +272,8 @@ git-sync 是唯一算「版本号」的节点。它的 `build-artifact-name`（=
 kubectl apply -f pvc/nfs-pv.yaml
 kubectl apply -f pvc/nfs-pvc.yaml
 
-# 2. 凭据（Gitee SSH、Nexus 账号、镜像拉取）
-kubectl apply -f secrets/gitee-ssh-secret.yaml -n argo
+# 2. 凭据（GitLab SSH、Nexus 账号、镜像拉取）
+kubectl apply -f secrets/gitlab-ssh-secret.yaml -n argo
 kubectl apply -f secrets/nexus-credentials.yaml   -n argo   # nexus 账号密码（key: username/password）
 kubectl apply -f secrets/nexus-registry-credentials.yaml -n argo  # imagePullSecret（dockerconfigjson）
 
@@ -299,7 +299,7 @@ kubectl apply -f pipelinetemplate/go-cicd-pipeline.yaml -n argo
 ```shell
 argo submit --from workflowtemplate/go-cicd-pipeline -n argo \
   -p app-name=my-app \
-  -p git-url=git@gitee.com:xxx/my-app.git \
+  -p git-url=git@gitlab.com:xxx/my-app.git \
   -p git-branch=main
 # 可选覆盖示例：
 #   -p env=prod -p deploy-namespace=my-app-prod -p deploy-replicas=3
@@ -325,7 +325,7 @@ spec:
       - name: app-name
         value: my-app
       - name: git-url
-        value: git@gitee.com:xxx/my-app.git
+        value: git@gitlab.com:xxx/my-app.git
       - name: git-branch
         value: main
       # 其余参数走模板默认，或在此覆盖

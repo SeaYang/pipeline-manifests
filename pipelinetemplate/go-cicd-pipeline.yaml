@@ -18,17 +18,17 @@ spec:
   serviceAccountName: argo
   entrypoint: main
   # 卷声明：通过 templateRef 调用子任务时，Argo 不会带入子模板 spec.volumes 里的卷，
-  #           父流水线必须在自身 spec.volumes 中声明同名卷（shared-data / gitee-ssh）。
+  #           父流水线必须在自身 spec.volumes 中声明同名卷（shared-data / gitlab-ssh）。
   # go-k8s-deploy-via-api 不挂 PVC（用 in-cluster SA token + CA 认证），这里声明不影响它。
   volumes:
     # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
     - name: shared-data
       persistentVolumeClaim:
         claimName: nfs-pvc
-    # Gitee SSH 凭据（见 secrets/gitee-ssh-secret.yaml）
-    - name: gitee-ssh
+    # GitLab SSH 凭据（见 secrets/gitlab-ssh-secret.yaml）
+    - name: gitlab-ssh
       secret:
-        secretName: gitee-ssh-secret
+        secretName: gitlab-ssh-secret
   arguments:
     parameters:
       # ======================== 应用与源码（必填）========================
@@ -36,8 +36,8 @@ spec:
         default: "go-web-demo"
         description: "应用唯一标识；同时构成 nexus 镜像 repo 路径，且当 deploy-name 留空时作为 Deployment 名（须 DNS-1123）"
       - name: git-url
-        default: "git@gitee.com:awsomeyangtu/go-web-demo.git"
-        description: "Gitee 仓库 SSH URL，如 git@gitee.com:xxx/yyy.git"
+        default: "git@gitlab.com:SeaYang2/go-web-demo.git"
+        description: "GitLab 仓库 SSH URL，如 git@gitlab.com:xxx/yyy.git"
       - name: git-branch
         default: "master"
         description: "目标构建分支"

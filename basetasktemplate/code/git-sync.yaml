@@ -19,17 +19,17 @@ spec:
   entrypoint: entrypoint
   # 声明本模板依赖的卷。
   # 说明：当父 Workflow 通过 templateRef 调用本模板时，Argo 不会自动带入这里的 volumes，
-  #       父 Workflow 需在自身的 spec.volumes 中声明同名卷（shared-data / gitee-ssh）。
+  #       父 Workflow 需在自身的 spec.volumes 中声明同名卷（shared-data / gitlab-ssh）。
   #       这里保留声明是为了：1) 文档化依赖；2) 支持以 workflowTemplateRef 整体引用或独立测试。
   volumes:
     # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
     - name: shared-data
       persistentVolumeClaim:
         claimName: nfs-pvc
-    # Gitee SSH 凭据（见 secrets/gitee-ssh-secret.yaml）
-    - name: gitee-ssh
+    # GitLab SSH 凭据（见 secrets/gitlab-ssh-secret.yaml）
+    - name: gitlab-ssh
       secret:
-        secretName: gitee-ssh-secret
+        secretName: gitlab-ssh-secret
   templates:
     - name: entrypoint
       activeDeadlineSeconds: 1800
@@ -47,10 +47,10 @@ spec:
             default: "{{workflow.name}}"
             description: "本次运行名称，用于构建隔离的 workspace 子目录"
           - name: git-url
-            default: "git@gitee.com:awsomeyangtu/go-web-demo.git"
-            description: "Gitee 仓库 SSH URL，如 git@gitee.com:xxx/yyy.git"
+            default: "git@gitlab.com:SeaYang2/go-web-demo.git"
+            description: "GitLab 仓库 SSH URL，如 git@gitlab.com:xxx/yyy.git"
           - name: git-branch
-            default: "master"
+            default: "main"
             description: "目标构建分支"
           - name: build-artifact-storage-repo
             default: "raw-hosted"
@@ -68,7 +68,7 @@ spec:
             default: "/shared-data/workspace"
             description: "工作目录根，每次 pipeline-run 一个子目录（内部使用）"
           - name: git-default-branch
-            default: "master"
+            default: "main"
             description: "默认分支，首次 clone 与 cleanup 回退均使用，以节省磁盘"
           - name: artifact-repo-domain
             default: "192.168.10.134"
@@ -121,8 +121,8 @@ spec:
         volumeMounts:
           - mountPath: /shared-data/
             name: shared-data
-          - mountPath: /gitee-ssh
-            name: gitee-ssh
+          - mountPath: /gitlab-ssh
+            name: gitlab-ssh
         env:
           - name: TZ
             value: Asia/Shanghai
@@ -146,7 +146,7 @@ spec:
           readonly EXIT_EXTERNAL_ERROR=170  # 外部依赖错误（git remote 不可达 / 获取锁超时）
 
           # ---------- 1. SSH 凭据（secret 挂载默认 0444，SSH 拒绝，故拷到 /root/.ssh 并收紧权限）----------
-          cp -R /gitee-ssh /root/.ssh 2>/dev/null || true
+          cp -R /gitlab-ssh /root/.ssh 2>/dev/null || true
           chmod 700 /root/.ssh 2>/dev/null || true
           chmod -R 400 /root/.ssh/* 2>/dev/null || true
           git config --global --add safe.directory "*"
