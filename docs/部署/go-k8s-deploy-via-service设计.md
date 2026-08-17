@@ -240,7 +240,7 @@ flowchart TD
 
 收益：① 流水线被攻破不等于集群被攻破；② 加/换/收口集群只动部署服务；③ 所有部署行为在部署服务侧统一审计、可回放、可回滚。
 
-> 切到方案二后，[deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) 对 `argo` SA 的绑定可移除——那套 deployment/service 权限应改绑到**部署服务自己的 SA**。
+> 切到方案二后，[deploy-role.yml](../../rbac/deploy-role.yml) 对 `argo` SA 的绑定可移除——那套 deployment/service 权限应改绑到**部署服务自己的 SA**。
 
 ---
 
@@ -276,7 +276,7 @@ docker push 192.168.10.134:8082/curl-jq:alpine-3.22
 
 ### 8.1 部署服务侧（Java，本仓库不含实现）
 
-按 [§四](#四部署服务-api-契约java-侧需实现) 的契约实现并部署：暴露 `POST /api/v1/deploys`、`GET /api/v1/deploys/{id}`，内部用 `io.kubernetes:client-java`（或 `fabric8`）调 k8s API 做 apply + rollout。把服务自身的 SA 配上 deployment/service 写权限（复用 [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) 的 Role，改绑到部署服务 SA）。
+按 [§四](#四部署服务-api-契约java-侧需实现) 的契约实现并部署：暴露 `POST /api/v1/deploys`、`GET /api/v1/deploys/{id}`，内部用 `io.kubernetes:client-java`（或 `fabric8`）调 k8s API 做 apply + rollout。把服务自身的 SA 配上 deployment/service 写权限（复用 [deploy-role.yml](../../rbac/deploy-role.yml) 的 Role，改绑到部署服务 SA）。
 
 ### 8.2 部署本模板 + （可选）token
 

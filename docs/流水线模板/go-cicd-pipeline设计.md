@@ -99,7 +99,7 @@ flowchart TD
 | imagePullSecret | `nexus-registry-credentials`（部署侧拉私有镜像用） | 见 [go-k8s-deploy-via-api设计](../部署/go-k8s-deploy-via-api设计.md) |
 | buildkitd | 集群内 `Deployment+Service`，`tcp://buildkitd:1234` | [go-build-image.yaml](../../basetasktemplate/build/go-build-image.yaml) |
 | 运行时基础镜像 | `192.168.10.134:8082/go-runtime-base:alpine-3.22` | [go运行时基础镜像构建](../工具/go运行时基础镜像构建.md) |
-| deploy-role（RBAC） | argo SA 对 deployment/service 的读写权限 | `环境搭建/argo-workflows/yml/deploy-role.yml` |
+| deploy-role（RBAC） | argo SA 对 deployment/service 的读写权限 | `rbac/deploy-role.yml` |
 | 五个子任务模板 | 已 `kubectl apply` 到 `argo` ns | 见第十节 |
 | 构建镜像 | `golang:1.26.4-alpine`（自带 Go 工具链） | 国内建议预加载后改 `imagePullPolicy: Never` |
 
@@ -278,7 +278,7 @@ kubectl apply -f secrets/nexus-credentials.yaml   -n argo   # nexus 账号密码
 kubectl apply -f secrets/nexus-registry-credentials.yaml -n argo  # imagePullSecret（dockerconfigjson）
 
 # 3. RBAC（argo SA 管理 deployment/service）
-kubectl apply -f 环境搭建/argo-workflows/yml/deploy-role.yml -n argo
+kubectl apply -f rbac/deploy-role.yml -n argo
 
 # 4. buildkitd（镜像构建依赖）
 kubectl apply -f basetasktemplate/tools/buildkitd.yaml -n argo

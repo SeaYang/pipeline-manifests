@@ -22,7 +22,7 @@ flowchart LR
   end
 ```
 
-> ⚠️ **权限模型与方案一完全相同**：仍用 Argo 挂载到 Pod 的 ServiceAccount token + CA 认证，仍需 [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) 授权。方案三**没有**把凭证移出流水线（那是方案二的事）——它只是把 `kubectl` 换成了 `curl`。
+> ⚠️ **权限模型与方案一完全相同**：仍用 Argo 挂载到 Pod 的 ServiceAccount token + CA 认证，仍需 [deploy-role.yml](../../rbac/deploy-role.yml) 授权。方案三**没有**把凭证移出流水线（那是方案二的事）——它只是把 `kubectl` 换成了 `curl`。
 
 ---
 
@@ -81,7 +81,7 @@ curl --cacert "$CACERT" -H "Authorization: Bearer $TOKEN" "$APISERVER/..."
 - `KUBERNETES_SERVICE_HOST/PORT`：kubelet 注入，指向集群内 apiserver 的 Service `kubernetes`。
 - `token`：当前 Pod 的 ServiceAccount token（这里是 `argo` SA）。
 - `ca.crt`：集群 CA，校验 apiserver 的 TLS 证书。
-- 权限：由 `argo` SA 绑定的 [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) 决定——`403` 即 RBAC 不足。
+- 权限：由 `argo` SA 绑定的 [deploy-role.yml](../../rbac/deploy-role.yml) 决定——`403` 即 RBAC 不足。
 
 ### 3.2 声明式 apply：Server-Side Apply（SSA）
 
@@ -212,7 +212,7 @@ docker push 192.168.10.134:8082/curl-jq:alpine-3.22
 ### 部署
 
 ```shell
-kubectl apply -f 环境搭建/argo-workflows/yml/deploy-role.yml     # RBAC（与方案一相同）
+kubectl apply -f rbac/deploy-role.yml     # RBAC（与方案一相同）
 kubectl apply -f basetasktemplate/deploy/go-k8s-deploy-via-api.yaml -n argo
 ```
 
@@ -265,7 +265,7 @@ kubectl apply -f basetasktemplate/deploy/go-k8s-deploy-via-api.yaml -n argo
 - [go-k8s-deploy设计.md](./go-k8s-deploy设计.md) —— 方案一（kubectl 直连，同权限模型）
 - [go-k8s-deploy-via-service设计.md](./go-k8s-deploy-via-service设计.md) —— 方案二（部署服务代理）
 - [镜像构建与推送设计.md](../构建/镜像构建与推送设计.md) —— 上游 push-image-nexus3（提供 `nexus-image-ref`）
-- [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) —— RBAC（方案三与方案一相同）
+- [deploy-role.yml](../../rbac/deploy-role.yml) —— RBAC（方案三与方案一相同）
 - [nexus3搭建.md](../../环境搭建/制品仓库/nexus3搭建.md) / [docker_v28.2.2.md](../../环境搭建/docker/docker_v28.2.2.md) —— 节点 insecure-registries 前置条件
 - 外部：[Server-Side Apply 文档](https://kubernetes.io/docs/reference/using-api/server-side-apply/)、[Accessing the API from a Pod（in-cluster）](https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/)、[Deployment status 字段](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#deploymentstatus-v1-apps)
 - 清单文件：[go-k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/go-k8s-deploy-via-api.yaml)

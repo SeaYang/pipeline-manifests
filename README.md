@@ -30,6 +30,7 @@ pipeline-manifests/
 │   ├── k8s/                    #   Kubernetes 集群搭建（v1.23.3）
 │   ├── docker/                 #   Docker 安装（v28.2.2）
 │   ├── argo-workflows/         #   Argo Workflows 部署（v3.4.8）
+│   ├── metrics-server/         #   metrics-server 部署（v0.6.1）
 │   └── 制品仓库/               #   Nexus3 制品仓库搭建
 ├── basetasktemplate/          # 原子任务模板（WorkflowTemplate）
 │   ├── code/                   #   代码同步
@@ -42,6 +43,7 @@ pipeline-manifests/
 ├── config/                    # ConfigMap 配置
 ├── secrets/                   # Secret 凭据
 ├── pvc/                       # NFS 共享存储 PV/PVC
+├── rbac/                      # RBAC 权限配置（部署角色、metrics 读取）
 ├── dockerfile/                # 运行时基础镜像 Dockerfile
 └── docs/                      # 设计文档
 ```
@@ -71,6 +73,7 @@ pipeline-manifests/
 - **config/** — ConfigMap 配置，如 pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传
 - **secrets/** — 凭据管理，包括 Git 仓库 SSH 私钥、Nexus3 登录凭据等
 - **pvc/** — 基于 NFS 的共享存储 PV/PVC，跨 Pod 传递构建产物
+- **rbac/** — RBAC 权限配置，包括部署角色的 Role/RoleBinding（`deploy-role.yml`，供部署节点操作 K8s 资源）与 Argo Server 节点指标读取权限（`argo-server-node-metrics-reader.yml`）
 
 ### dockerfile（运行时基础镜像）
 
@@ -130,8 +133,9 @@ flowchart LR
 | ③ Docker | [docker_v28.2.2.md](环境搭建/docker/docker_v28.2.2.md) | 容器运行时 |
 | ④ K8s 集群 | [v1.23.3.md](环境搭建/k8s/v1.23.3.md) | Kubernetes 集群 |
 | ⑤ Argo Workflows | [v3.4.8.md](环境搭建/argo-workflows/v3.4.8.md) | 流水线引擎 |
-| ⑥ Nexus3 | [nexus3搭建.md](环境搭建/制品仓库/nexus3搭建.md) | 制品与镜像仓库 |
-| ⑦ NFS 共享存储 | [基于NFS的PV-PVC共享存储搭建.md](docs/存储/基于NFS的PV-PVC共享存储搭建.md) | 跨 Pod 共享构建产物 |
+| ⑥ metrics-server | [v0.6.1搭建.md](环境搭建/metrics-server/v0.6.1搭建.md) | 集群资源指标（kubectl top） |
+| ⑦ Nexus3 | [nexus3搭建.md](环境搭建/制品仓库/nexus3搭建.md) | 制品与镜像仓库 |
+| ⑧ NFS 共享存储 | [基于NFS的PV-PVC共享存储搭建.md](docs/存储/基于NFS的PV-PVC共享存储搭建.md) | 跨 Pod 共享构建产物 |
 
 ### 2. 部署基础设施清单
 
@@ -148,9 +152,8 @@ kubectl apply -f config/
 # 构建工具（buildkitd 构建引擎）
 kubectl apply -f basetasktemplate/tools/
 
-# RBAC（部署权限）
-kubectl apply -f 环境搭建/argo-workflows/yml/deploy-role.yml
-kubectl apply -f 环境搭建/argo-workflows/yml/workflow-role.yml
+# RBAC（部署权限 + pipeline-server 节点读取权限）
+kubectl apply -f rbac/
 ```
 
 ### 3. 部署原子任务模板

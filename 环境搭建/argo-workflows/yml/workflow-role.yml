@@ -1,3 +1,6 @@
+# 废弃，没用的yml ！！！！！
+
+
 # 补齐官方 install.yaml 中被裁掉的「工作流 Pod」RBAC。
 #
 # 背景：argo3.4.8.yml 只给了 workflow-controller（argo SA）权限，

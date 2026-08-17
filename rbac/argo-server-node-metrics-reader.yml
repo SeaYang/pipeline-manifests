@@ -1,0 +1,38 @@
+# pipeline-server 复用 argo-server SA token 访问 K8s API，需补齐官方 install.yaml 未授予的权限：
+#   1. 集群管理「测试连接」+ 调度打分 listNodes：core group 的 nodes（cluster scope），
+#      缺失时报 403: nodes is forbidden: User "system:serviceaccount:argo:argo-server"
+#      cannot list resource "nodes" in API group "" at the cluster scope
+#   2. 空闲内存打分 getNodeMemoryUsageBytes：metrics.k8s.io 的 nodes
+#      （需集群已安装 metrics-server；无权限/无 API 时打分降级为中性分 0.5，不影响可用性）
+#
+# 注意：nodes 是集群级资源，必须用 ClusterRole + ClusterRoleBinding，
+# 不能塞进 workflow-role.yml（那是 namespaced Role，且绑定的是 default SA）。
+#
+# 应用：kubectl apply -f argo-server-node-metrics-reader.yml
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argo-server-node-metrics-reader
+rules:
+  # 节点列表/状态（测试连接、调度打分过滤 NotReady 与 control-plane 节点）
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  # 节点内存用量（空闲内存打分，metrics-server 提供）
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argo-server-node-metrics-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argo-server-node-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: argo-server
+    namespace: argo

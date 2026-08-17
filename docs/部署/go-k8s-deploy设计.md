@@ -2,7 +2,7 @@
 
 > 清单文件：
 > - [go-k8s-deploy.yaml](../../basetasktemplate/deploy/go-k8s-deploy.yaml) —— 接收完整镜像名，部署 Deployment + ClusterIP Service，并以健康检查判定成败
-> - [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) —— 为 argo SA 补充 deployment/service 管理权限（RBAC）
+> - [deploy-role.yml](../../rbac/deploy-role.yml) —— 为 argo SA 补充 deployment/service 管理权限（RBAC）
 >
 > 📌 **本文为方案一（直连 kubectl 部署）**。另有两种备选：
 > - **方案二** [go-k8s-deploy-via-service设计.md](./go-k8s-deploy-via-service设计.md) —— 调用自研「部署服务」HTTP API 间接部署（凭证收敛、多集群，真实 CD 方向）
@@ -97,7 +97,7 @@ argo 官方 `install.yaml` 把 `argo` ServiceAccount 绑定到 `argo-cluster-rol
 Error from server (Forbidden): deployments.apps is forbidden: User "system:serviceaccount:argo:argo" cannot create resource "deployments" ...
 ```
 
-本仓库提供 [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml)（Role + RoleBinding，部署在 `argo` ns，绑定 `argo` SA），授权范围恰好覆盖 `apply` 与 `rollout status` 所需：
+本仓库提供 [deploy-role.yml](../../rbac/deploy-role.yml)（Role + RoleBinding，部署在 `argo` ns，绑定 `argo` SA），授权范围恰好覆盖 `apply` 与 `rollout status` 所需：
 
 | apiGroup | resources | verbs |
 | --- | --- | --- |
@@ -105,10 +105,10 @@ Error from server (Forbidden): deployments.apps is forbidden: User "system:servi
 | `""`（core） | services, services/finalizers, pods, pods/log, events | get/list/watch/create/update/patch/delete |
 
 ```shell
-kubectl apply -f 环境搭建/argo-workflows/yml/deploy-role.yml
+kubectl apply -f rbac/deploy-role.yml
 ```
 
-> 与 [workflow-role.yml](../../环境搭建/argo-workflows/yml/workflow-role.yml) 同属「补齐 argo 工作流任务所需 RBAC」，故放同目录。
+> 与 [workflow-role.yml](../../环境搭建/argo-workflows/yml/workflow-role.yml) 同属「补齐 argo 工作流任务所需 RBAC」。
 
 ### 4.2 k8s 节点信任 nexus3 的 HTTP 仓库（最易遗漏）
 
@@ -316,7 +316,7 @@ resources:                      # requests = limits（Guaranteed QoS）
 ### 7.1 清单文件
 
 - [go-k8s-deploy.yaml](../../basetasktemplate/deploy/go-k8s-deploy.yaml) —— 部署任务模板
-- [deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml) —— 部署所需 RBAC（Role + RoleBinding）
+- [deploy-role.yml](../../rbac/deploy-role.yml) —— 部署所需 RBAC（Role + RoleBinding）
 
 > 本文不重复贴完整 YAML，以清单为单一事实来源。
 
@@ -327,7 +327,7 @@ resources:                      # requests = limits（Guaranteed QoS）
 #    /etc/docker/daemon.json 增加 "insecure-registries": ["192.168.10.134:8082"]
 
 # 2. 部署 RBAC（见 4.1）
-kubectl apply -f 环境搭建/argo-workflows/yml/deploy-role.yml
+kubectl apply -f rbac/deploy-role.yml
 
 # 3. 预拉取 kubectl 镜像（见 4.3）
 #    docker pull bitnami/kubectl:1.23   # 或转存到 nexus3 后改 deploy-kubectl-image 入参
@@ -428,4 +428,4 @@ kubectl -n argo get deploy,svc,pod -l app.kubernetes.io/name=go-web-demo
 - [nexus3搭建.md](../../环境搭建/制品仓库/nexus3搭建.md) —— nexus3 docker-hosted（HTTP 8082、匿名拉取）
 - [docker_v28.2.2.md](../../环境搭建/docker/docker_v28.2.2.md) —— 节点 docker daemon.json（4.2 在此追加 insecure-registries）
 - [镜像加速.md](../../环境搭建/镜像加速.md) —— kubectl 镜像国内拉取
-- 清单文件：[go-k8s-deploy.yaml](../../basetasktemplate/deploy/go-k8s-deploy.yaml)、[deploy-role.yml](../../环境搭建/argo-workflows/yml/deploy-role.yml)
+- 清单文件：[go-k8s-deploy.yaml](../../basetasktemplate/deploy/go-k8s-deploy.yaml)、[deploy-role.yml](../../rbac/deploy-role.yml)
