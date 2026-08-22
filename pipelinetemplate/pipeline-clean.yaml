@@ -1,0 +1,70 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: pipeline-clean
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: pipeline-clean
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "流水线终态清理流水线：clean-sleep 等待收敛 → delete-workflow 删除业务 Workflow → clean-pipeline 删除中间产物目录并回调后端置成功。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: pipeline-clean
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: main
+  # 声明本模板依赖的卷。
+  # 说明：当通过 templateRef 调用 clean-pipeline 时，Argo 不会自动带入子模板里声明的
+  #       volumes，必须在父 Workflow 的 spec.volumes 中声明同名卷，
+  #       否则任务挂卷时报 "volume 'shared-data' not found in workflow spec"。
+  volumes:
+    # 共享存储 PVC（清理其上的中间产物目录）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+  # TTL 自动删除：成功 60s 后删（清理本身成功即无保留价值）；
+  # 失败 1 天后删（保留排查窗口，兜底任务在 20 分钟内已反查回填终态，1 天足够人工翻看）
+  ttlStrategy:
+    secondsAfterSuccess: 60
+    secondsAfterFailure: 86400
+  arguments:
+    parameters:
+      - name: pipeline-run-name
+        description: "业务流水线的 pipelineRunName（必填）"
+      - name: clean-wait-seconds
+        default: "30"
+        description: "删除前等待秒数"
+  templates:
+    - name: main
+      dag:
+        tasks:
+          - name: clean-sleep
+            templateRef:
+              name: clean-sleep
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: clean-wait-seconds
+                  value: "{{workflow.parameters.clean-wait-seconds}}"
+          - name: delete-workflow
+            depends: clean-sleep
+            templateRef:
+              name: delete-workflow
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: pipeline-run-name
+                  value: "{{workflow.parameters.pipeline-run-name}}"
+          - name: clean-pipeline
+            depends: delete-workflow
+            templateRef:
+              name: clean-pipeline
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: pipeline-run-name
+                  value: "{{workflow.parameters.pipeline-run-name}}"

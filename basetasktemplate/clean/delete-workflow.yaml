@@ -1,0 +1,38 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: delete-workflow
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: delete-workflow
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "终态清理任务：使用 argo CLI 删除业务 Workflow 对象。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: delete-workflow
+      app.kubernetes.io/part-of: pipeline
+  # argocli 镜像基于 scratch 无 sh，只能用 container 直接执行 argo 二进制（不能用 script）；
+  # 认证走 Pod 的 SA（serviceAccountName=argo 需具备 workflow 删除权限），in-cluster 直连 API。
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 300
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            description: "业务流水线的 pipelineRunName（Argo Workflow 名称）"
+          - name: argo-namespace
+            default: "argo"
+            description: "业务 Workflow 所在 namespace"
+      container:
+        image: quay.io/argoproj/argocli:v3.4.8
+        imagePullPolicy: IfNotPresent
+        command: [argo]
+        args: ["-n", "{{inputs.parameters.argo-namespace}}", "delete", "{{inputs.parameters.pipeline-run-name}}"]

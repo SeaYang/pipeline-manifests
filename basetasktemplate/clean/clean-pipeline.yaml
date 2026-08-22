@@ -1,0 +1,76 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: clean-pipeline
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: clean-pipeline
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "终态清理任务：删除 PVC 共享存储上的中间产物目录，并回调 pipeline-server 将清理记录置为成功。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: clean-pipeline
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  volumes:
+    # 共享存储 PVC（与业务流水线同卷，清理其上的中间产物目录）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 300
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            description: "业务流水线的 pipelineRunName（Argo Workflow 名称）"
+          - name: shared-data-root
+            default: "/shared-data"
+            description: "PVC 挂载根路径"
+      script:
+        image: "yangtu/cix:0.1.2"
+        imagePullPolicy: IfNotPresent
+        command: [sh, -eux]
+        envFrom:
+          # pipeline-server 后端地址（PIPELINE_SERVER_URL），与 push-raw-nexus3 的回传方式一致
+          # 注意：envFrom 必须放在 script（container）内部，放在模板层级会被 CRD 裁剪导致变量不生效
+          - configMapRef:
+              name: pipeline-server-config
+        volumeMounts:
+          - name: shared-data
+            mountPath: /shared-data
+        source: |
+          PIPELINE_RUN_NAME="{{inputs.parameters.pipeline-run-name}}"
+          SHARED_DATA_ROOT="{{inputs.parameters.shared-data-root}}"
+
+          # 1. 删除 PVC 上的中间产物目录：image / target / workspace 下对应的 pipelineRunName 子目录
+          for dir in image target workspace; do
+            target="${SHARED_DATA_ROOT}/${dir}/${PIPELINE_RUN_NAME}"
+            if [ -d "$target" ]; then
+              rm -rf "$target"
+              echo "已删除产物目录: $target"
+            else
+              echo "产物目录不存在，跳过: $target"
+            fi
+          done
+
+          # 2. 回调 pipeline-server，将清理记录置为成功（接口幂等，失败重试由 retryStrategy 兜底）
+          if [ -z "${PIPELINE_SERVER_URL:-}" ]; then
+            echo "[Error] PIPELINE_SERVER_URL 为空，请检查 ConfigMap（pipeline-server-config）"
+            exit 1
+          fi
+          curl -sS -f --retry 3 --retry-max-time 60 --retry-all-errors \
+            -X POST "${PIPELINE_SERVER_URL}/pipeline-clean/callback" \
+            -H "Content-Type: application/json" \
+            -d '{"pipelineRunName": "'"${PIPELINE_RUN_NAME}"'"}'
+          echo "清理回调完成"
+      retryStrategy:
+        limit: 3
+        retryPolicy: "OnError"   # 网络抖动重试；接口幂等，重复回调无副作用

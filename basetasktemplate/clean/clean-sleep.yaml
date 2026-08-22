@@ -1,0 +1,34 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: clean-sleep
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: clean-sleep
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "终态清理任务：等待指定秒数，给 Pod 终止与日志收敛留缓冲窗口。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: clean-sleep
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 120
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: clean-wait-seconds
+            default: "30"
+            description: "等待秒数，给 Pod 终止与日志收敛留缓冲"
+      container:
+        image: "yangtu/cix:0.1.2"
+        imagePullPolicy: IfNotPresent
+        command: [sh, -c]
+        args: ["echo '等待 {{inputs.parameters.clean-wait-seconds}}s（Pod 终止/日志收敛缓冲窗口）...'; sleep '{{inputs.parameters.clean-wait-seconds}}'"]
