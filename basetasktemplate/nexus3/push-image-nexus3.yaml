@@ -92,7 +92,7 @@ spec:
             name: shared-data
         env:
           - name: TZ
-            value: Asia/Shanghai
+            value: CST-8
           # nexus 账号密码走 Secret（与 buildkit-build 用 secretKeyRef 管理凭据的做法一致）。
           # 建议为制品上传单独建账号，避免直接用 admin。Secret 创建见设计文档「前置资源」。
           - name: NEXUS_USERNAME
@@ -109,16 +109,17 @@ spec:
         envFrom:
           - configMapRef:
               name: pipeline-server-config
+          # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/error
+          - configMapRef:
+              name: log-config
         image: "{{inputs.parameters.skopeo-image}}"
         imagePullPolicy: IfNotPresent
         command: [ sh ]
         source: |
           set -eu
 
-          # ---------- 颜色（自包含，不依赖外部 configMap；Argo UI 会渲染 ANSI）----------
-          C_Y='\033[1;33m'; C_R='\033[1;31m'; C_OFF='\033[0m'
-          info()  { printf "${C_Y} [Info] %s${C_OFF}\n"  "$*"; }
-          error() { printf "${C_R} [Error] %s${C_OFF}\n" "$*"; }
+          # ---------- 日志函数（来自 ConfigMap log-config，含时间戳/颜色）----------
+          eval "$LOG_SH"
 
           # ---------- 错误码（集中定义，语义与 go-build / go-build-image 保持一致）----------
           readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（tar 不存在、账号缺失等）

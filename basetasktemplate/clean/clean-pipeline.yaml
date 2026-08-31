@@ -43,10 +43,16 @@ spec:
           # 注意：envFrom 必须放在 script（container）内部，放在模板层级会被 CRD 裁剪导致变量不生效
           - configMapRef:
               name: pipeline-server-config
+          # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/error/success
+          - configMapRef:
+              name: log-config
         volumeMounts:
           - name: shared-data
             mountPath: /shared-data
         source: |
+          # ---------- 日志函数（来自 ConfigMap log-config，含时间戳/颜色）----------
+          eval "$LOG_SH"
+
           PIPELINE_RUN_NAME="{{inputs.parameters.pipeline-run-name}}"
           SHARED_DATA_ROOT="{{inputs.parameters.shared-data-root}}"
 
@@ -55,22 +61,22 @@ spec:
             target="${SHARED_DATA_ROOT}/${dir}/${PIPELINE_RUN_NAME}"
             if [ -d "$target" ]; then
               rm -rf "$target"
-              echo "已删除产物目录: $target"
+              info "已删除产物目录: $target"
             else
-              echo "产物目录不存在，跳过: $target"
+              info "产物目录不存在，跳过: $target"
             fi
           done
 
           # 2. 回调 pipeline-server，将清理记录置为成功（接口幂等，失败重试由 retryStrategy 兜底）
           if [ -z "${PIPELINE_SERVER_URL:-}" ]; then
-            echo "[Error] PIPELINE_SERVER_URL 为空，请检查 ConfigMap（pipeline-server-config）"
+            error "PIPELINE_SERVER_URL 为空，请检查 ConfigMap（pipeline-server-config）"
             exit 1
           fi
           curl -sS -f --retry 3 --retry-max-time 60 --retry-all-errors \
             -X POST "${PIPELINE_SERVER_URL}/pipeline-clean/callback" \
             -H "Content-Type: application/json" \
             -d '{"pipelineRunName": "'"${PIPELINE_RUN_NAME}"'"}'
-          echo "清理回调完成"
+          success "清理回调完成"
       retryStrategy:
         limit: 3
         retryPolicy: "OnError"   # 网络抖动重试；接口幂等，重复回调无副作用

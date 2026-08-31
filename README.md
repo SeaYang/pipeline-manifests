@@ -70,7 +70,7 @@ pipeline-manifests/
 
 ### config / secrets / pvc（基础设施配置）
 
-- **config/** — ConfigMap 配置，如 pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传
+- **config/** — ConfigMap 配置：`pipeline-server-config`（pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传）、`log-config`（统一日志函数库 LOG_SH，颜色+时间戳，各任务 envFrom 注入后 `eval "$LOG_SH"` 使用）
 - **secrets/** — 凭据管理，包括 Git 仓库 SSH 私钥、Nexus3 登录凭据等
 - **pvc/** — 基于 NFS 的共享存储 PV/PVC，跨 Pod 传递构建产物
 - **rbac/** — RBAC 权限配置，包括部署角色的 Role/RoleBinding（`deploy-role.yml`，供部署节点操作 K8s 资源）与 Argo Server 节点指标读取权限（`argo-server-node-metrics-reader.yml`）
@@ -146,7 +146,7 @@ kubectl apply -f secrets/
 # 共享存储
 kubectl apply -f pvc/
 
-# ConfigMap（pipeline-server 地址）
+# ConfigMap（pipeline-server 地址 + 统一日志函数库 log-config）
 kubectl apply -f config/
 
 # 构建工具（buildkitd 构建引擎）
