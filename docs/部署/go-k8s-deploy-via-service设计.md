@@ -3,7 +3,7 @@
 > 清单文件：
 > - [go-k8s-deploy-via-service.yaml](../../basetasktemplate/deploy/go-k8s-deploy-via-service.yaml) —— Argo 侧模板：调用部署服务 HTTP API，不直接碰 k8s
 >
-> 配套阅读：[方案一 go-k8s-deploy设计.md](./go-k8s-deploy设计.md)（直连 kubectl）、[方案三 go-k8s-deploy-via-api设计.md](./go-k8s-deploy-via-api设计.md)（curl 直调 k8s API）—— 方案一/三都是流水线直连本集群（权限在流水线侧），本方案二才是把凭证收敛到部署服务的架构跃迁
+> 配套阅读：[方案一 go-k8s-deploy设计.md](./go-k8s-deploy设计.md)（直连 kubectl）、[方案三 k8s-deploy-via-api设计.md](./k8s-deploy-via-api设计.md)（curl 直调 k8s API）—— 方案一/三都是流水线直连本集群（权限在流水线侧），本方案二才是把凭证收敛到部署服务的架构跃迁
 
 ---
 

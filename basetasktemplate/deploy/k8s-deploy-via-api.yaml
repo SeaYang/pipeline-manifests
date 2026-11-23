@@ -1,19 +1,19 @@
 apiVersion: argoproj.io/v1alpha1
 kind: WorkflowTemplate
 metadata:
-  name: go-k8s-deploy-via-api
+  name: k8s-deploy-via-api
   namespace: argo
   labels:
-    app.kubernetes.io/name: go-k8s-deploy-via-api
+    app.kubernetes.io/name: k8s-deploy-via-api
     app.kubernetes.io/version: "0.0.1"
     app.kubernetes.io/part-of: pipeline
     kubernetes.io/os: linux
   annotations:
-    app.kubernetes.io/description: "方案三（直调 k8s REST API）：不用 kubectl、也不用部署服务，直接用 curl 打 k8s API——Server-Side Apply 创建/更新 Deployment+Service（Pod 内 ServiceAccount token+CA 认证），再轮询 Deployment status 直到 availableReplicas 就绪。与方案一权限模型相同（仍需 deploy-role），只是把 kubectl 换成 curl，价值在于透明（看清 apply 底层）与去 CLI 依赖。设计详见 docs/部署/go-k8s-deploy-via-api设计.md。"
+    app.kubernetes.io/description: "方案三（直调 k8s REST API）：不用 kubectl、也不用部署服务，直接用 curl 打 k8s API——Server-Side Apply 创建/更新 Deployment+Service（Pod 内 ServiceAccount token+CA 认证），再轮询 Deployment status 直到 availableReplicas 就绪。与方案一权限模型相同（仍需 deploy-role），只是把 kubectl 换成 curl，价值在于透明（看清 apply 底层）与去 CLI 依赖。设计详见 docs/部署/k8s-deploy-via-api设计.md。"
 spec:
   workflowMetadata:
     labels:
-      app.kubernetes.io/name: go-k8s-deploy-via-api
+      app.kubernetes.io/name: k8s-deploy-via-api
       app.kubernetes.io/part-of: pipeline
   serviceAccountName: argo
   entrypoint: entrypoint
@@ -334,5 +334,5 @@ spec:
           # ---------- 6. 写出参 + 汇总 ----------
           echo -n "${clusterip:-unknown}" > /tmp/deploy-service-clusterip
           echo -n "SUCCEEDED"             > /tmp/deploy-status
-          info "go-k8s-deploy-via-api 完成：deployment/${deploy_name} 就绪（${avail}/${desired}），svc ClusterIP=${clusterip:-unknown}（ns=${deploy_ns}）"
+          info "k8s-deploy-via-api 完成：deployment/${deploy_name} 就绪（${avail}/${desired}），svc ClusterIP=${clusterip:-unknown}（ns=${deploy_ns}）"
           info "集群内验证健康检查：kubectl -n ${deploy_ns} exec deploy/${deploy_name} -- curl -s http://${clusterip:-<clusterip>}:${service_port}${health_path}"

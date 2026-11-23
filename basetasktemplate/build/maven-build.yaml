@@ -1,0 +1,233 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: maven-build
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: maven-build
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "在上游 git-sync 同步的源码基础上，用 Maven 容器执行 clean package 打出可执行 jar，归档到共享 PVC，并把产物路径暴露给下游（制品上传 / 镜像构建）。构建镜像由入参 build-maven-image 决定（maven-ci:3.9.9-temurin-8 / 17，多版本 JDK 靠换镜像 tag 切换，模板零改动）。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: maven-build
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  # 拉取私有构建镜像（maven-ci）的凭据。
+  # 注意：imagePullSecrets 是 WorkflowSpec 级字段（spec 顶层），Template 层没有该字段，
+  #       写在 templates[] 里会被 API server 静默剪除（无效）。
+  # 背景：docker-hosted 开启 Force basic authentication（规避 Nexus 3.77+ 的 null:// bearer
+  #       bug，见 k8s-deploy-via-api.yaml），匿名拉取被拒（no basic auth credentials）。
+  # 生效范围：① 独立运行本模板（argo submit --from workflowtemplate/maven-build）时由此处生效；
+  #           ② 流水线内被 templateRef 调用时——workflow 级字段不随 templateRef 传播到父 Workflow，
+  #              由父流水线 java-maven-package-deploy-pipeline 的 spec.imagePullSecrets 兜底
+  #              （父级对所有子任务 Pod 生效）。
+  imagePullSecrets:
+    - name: nexus-registry-credentials
+  entrypoint: entrypoint
+  # 声明本模板依赖的卷。
+  # 说明：当父 Workflow 通过 templateRef 调用本模板时，Argo 不会自动带入这里的 volumes，
+  #       父 Workflow 需在自身的 spec.volumes 中声明同名卷（shared-data / maven-settings）。
+  #       这里保留声明是为了：1) 文档化依赖；2) 支持以 workflowTemplateRef 整体引用或独立测试。
+  volumes:
+    # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    # Maven 私服配置（settings.xml 内容见 config/maven-settings-configmap.yaml）
+    - name: maven-settings
+      configMap:
+        name: maven-settings-configmap
+        items:
+          - key: settings.xml
+            path: settings.xml
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 1800
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            # default: "{{workflow.name}}"
+            default: "git-sync-qdpkt"
+            description: "本次运行名称，用作产物输出目录的隔离前缀（避免并发构建互相覆盖）"
+          - name: build-workspace-path
+            default: "/shared-data/workspace/git-sync-qdpkt/git"
+            description: "工作区根目录（上游 git-sync 同步源码的路径），脚本会 cd 进去执行构建"
+          - name: build-context-path
+            default: "."
+            description: "mvn 执行目录（聚合 pom 所在目录），相对工作区的路径，默认根目录。单模块项目填 . 即可；多模块仓填对应聚合层目录（如 user-service-parent）；也兼容直接填 xxx/pom.xml（自动取所在目录）"
+          - name: build-module-path
+            default: "."
+            description: "主程序 module 路径，相对 build-context-path。单模块工程填 .（不加 -pl 全量构建）；多模块仓填目标 module（如 user-service），脚本自动换算 -pl ./xxx -am 只构建该模块及依赖链"
+          - name: build-artifact-name
+            default: "java-web-demo"
+            description: "归档后的 jar 文件名（不含扩展名），通常取上游 git-sync 的同名出参（revision），保证制品名唯一可追溯"
+          - name: build-maven-image
+            default: "192.168.10.134:8082/maven-ci:3.9.9-temurin-17"
+            description: "构建容器镜像引用（内含 JDK+Maven+rsync 等 CI 工具）。多版本 JDK 靠换 tag 切换：jdk17 用 maven-ci:3.9.9-temurin-17，jdk8 用 maven-ci:3.9.9-temurin-8（镜像构建见 docs/构建/自定义镜像构建与推送指南.md）"
+          - name: maven-settings-path
+            default: "/root/.m2/settings.xml"
+            description: "settings.xml 路径，由 ConfigMap maven-settings-configmap 以 subPath 挂载提供"
+          - name: build-target-path
+            default: "/shared-data/target"
+            description: "pv 中保存制品的根目录（挂在共享 PVC 上，每次 run 在其下建子目录隔离）"
+      outputs:
+        parameters:
+          - name: build-artifact-path
+            valueFrom:
+              path: /tmp/build-artifact-path
+      script:
+        resources:
+          requests:
+            cpu: "0.5"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "4Gi"
+        volumeMounts:
+          # 共享存储：读上游 git-sync 的源码、写归档产物。
+          - mountPath: /shared-data/
+            name: shared-data
+          # Maven 私服配置：单文件挂载（subPath），不遮盖 /root/.m2 目录本身。
+          - mountPath: /root/.m2/settings.xml
+            subPath: settings.xml
+            name: maven-settings
+          # 依赖缓存：PVC 上固定子目录作 Maven 本地仓库，所有构建共享，二次构建大幅提速。
+          # （Maven 本地仓库默认就是 ${user.home}/.m2/repository，容器内即 /root/.m2/repository，
+          #  这里把它从容器可写层挪到 PVC 上，避免 Pod 销毁后缓存丢失）
+          - mountPath: /root/.m2/repository
+            subPath: maven-repository
+            name: shared-data
+        envFrom:
+          # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/error
+          - configMapRef:
+              name: log-config
+        env:
+          # 镜像内已预置 tzdata 并写入 /etc/localtime（Asia/Shanghai）
+          - name: TZ
+            value: Asia/Shanghai
+        # 构建镜像由入参 build-maven-image 决定（JDK+Maven 都在里面，换 tag 即换版本）。
+        image: "{{inputs.parameters.build-maven-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ bash ]
+        source: |
+          set -euo pipefail
+
+          # ---------- 日志函数（来自 ConfigMap log-config，含时间戳/颜色）----------
+          eval "$LOG_SH"
+
+          # ---------- 错误码（集中定义，语义与 go-build / git-sync 保持一致）----------
+          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（目录不存在、module 填错、产物未找到等）
+          readonly EXIT_BUILD_ERROR=110      # 构建失败（代码编译不过 / 依赖拉取失败，按最简原则合并）
+
+          # ---------- 入参 -> shell 变量 ----------
+          workspace="{{inputs.parameters.build-workspace-path}}"
+          ctx="{{inputs.parameters.build-context-path}}"
+          module="{{inputs.parameters.build-module-path}}"
+          artifact_name="{{inputs.parameters.build-artifact-name}}"
+          settings="{{inputs.parameters.maven-settings-path}}"
+          run_name="{{inputs.parameters.pipeline-run-name}}"
+          target_root="{{inputs.parameters.build-target-path}}"
+
+          # ---------- 0. 环境自检 ----------
+          # 打印实际 JDK/Maven 版本：构建镜像传错（jdk 版本与代码不匹配）第一时间在日志暴露。
+          java -version
+          mvn -version
+
+          # ---------- 1. 进入工作区 ----------
+          if ! cd "$workspace"; then
+            error "工作区目录不存在: $workspace"
+            exit "$EXIT_USER_ERROR"
+          fi
+
+          # ---------- 2. 校验并进入构建目录（聚合 pom 所在目录）----------
+          # 输入归一化：仅当以后缀 pom.xml 结尾才取其所在目录（避免路径中间含 .xml 子串被误判）。
+          case "$ctx" in
+            */pom.xml|pom.xml) ctx=$(dirname "$ctx") ;;
+          esac
+          ctx="${ctx%/}"
+          if [ ! -d "$ctx" ]; then
+            error "构建目录不存在: $ctx（请检查 build-context-path，相对工作区 ${workspace}）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          cd "$ctx"
+          info "当前构建目录: $(pwd)"
+
+          # ---------- 3. 解析目标模块（多模块 -pl 支持）----------
+          # module = "."  -> 单模块工程，全量构建，不加 -pl；
+          # module != "." -> 多模块仓的主程序 module，换算 -pl ./xxx -am（只构建它和它的依赖链）。
+          # 直接在 ctx 下校验相对路径存在，天然规避「module 不在 ctx 之下」的前缀换算问题。
+          module="${module%/}"
+          pl_args=""
+          module_dir="."
+          if [ "$module" != "." ]; then
+            if [ ! -d "$module" ]; then
+              error "模块目录不存在: $module（请检查 build-module-path，相对构建目录 $(pwd)）"
+              exit "$EXIT_USER_ERROR"
+            fi
+            case "$module" in
+              .*|/*) : ;;
+              *) module="./$module" ;;
+            esac
+            pl_args="-pl $module -am"
+            module_dir="$module"
+          fi
+
+          # ---------- 4. 求值产物名（不修改 pom，对项目零侵入）----------
+          # 让 Maven 解析完整 POM 模型（含父 pom 继承、属性插值）后给出 finalName 的最终值：
+          # 项目没配 finalName 时隐含值即 ${artifactId}-${version}，Spring Boot repackage/shade
+          # 等 fat-jar 插件也跟随它命名——名字是 Maven 自己算出来的，比改 pom 再 find 可靠。
+          # 注意：① 只带 -pl 不带 -am，保证只对目标 module 求值；
+          #       ② 不用 -q/-ntp：保留 Downloading 进度——首次构建需从私服回源拉插件与父 POM 链，
+          #         静默期会像『卡住』，有进度才能区分『慢』与『死』；
+          #       ③ 取值用『最后一行裸 token』策略（[INFO]/[ERROR] 行都带前缀或空格，天然被
+          #          ^[A-Za-z0-9._-]+$ 过滤），Maven 把 [ERROR] 打到 stdout 也不会误判。
+          info "求值构建产物名（help:evaluate）——首次构建需回源拉取依赖（有 Downloading 进度），可能耗时数分钟..."
+          eval_out=$(mvn -B -s "$settings" \
+              ${pl_args%% -am} \
+              org.apache.maven.plugins:maven-help-plugin:3.2.0:evaluate \
+              -Dexpression=project.build.finalName -DforceStdout 2>&1 \
+              | tr -d '\r' | sed '/^$/d' || true)
+          finalName=$(printf '%s\n' "$eval_out" | awk '$0 ~ /^[A-Za-z0-9._-]+$/ {v=$0} END {print v}')
+          if [ -z "$finalName" ]; then
+            error "无法解析构建产物名(finalName)。Maven 原始输出（末尾几行）:"
+            printf '%s\n' "$eval_out" | tail -n 8 | sed 's/^/    /'
+            error "常见原因：1) 依赖/插件拉取失败（私服不可达，看上方 Downloading/ERROR 日志）；2) build-module-path 不是主程序 module；3) build-context-path 不是可构建的 maven 工程"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+          info "产物名: ${finalName}.jar"
+
+          # ---------- 5. 执行构建（核心，最简一条命令）----------
+          # 同样不用 -q/-ntp：保留 Downloading 进度与 reactor 输出，首次全量拉依赖时可观测
+          #（缓存热了后 Downloading 行自然消失，无需再改回）。
+          info "开始构建..."
+          if ! mvn -B -Dmaven.test.skip=true clean package $pl_args -s "$settings"; then
+            error "构建失败：代码编译不过或依赖拉取失败，请查看上方 Maven 日志"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+
+          # ---------- 6. 定位产物（精确路径，不做全仓 find）----------
+          jar_path="${module_dir}/target/${finalName}.jar"
+          if [ ! -f "$jar_path" ]; then
+            error "产物未找到: $jar_path"
+            error "target 目录现有内容（辅助排查）:"
+            ls -lh "${module_dir}/target" 2>/dev/null || true
+            exit "$EXIT_USER_ERROR"
+          fi
+          ls -lh "$jar_path"
+
+          # ---------- 7. 归档产物（按运行实例隔离，重命名为 revision 名）----------
+          target_dir="${target_root}/${run_name}"
+          mkdir -p "$target_dir"
+          artifact_path="${target_dir}/${artifact_name}.jar"
+          mv -f "$jar_path" "$artifact_path"
+          info "已归档: $artifact_path"
+
+          # ---------- 8. 写出参 ----------
+          echo -n "$artifact_path" > /tmp/build-artifact-path
+          success "maven-build 完成，产物: $artifact_path"

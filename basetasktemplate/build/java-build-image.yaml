@@ -1,0 +1,229 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: java-build-image
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: java-build-image
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "在上游 maven-build 产出的可执行 jar 基础上，用 buildctl（直连集群内 buildkitd）包装成最小运行镜像，导出为 docker tar 落到共享 PVC，并把 tar 路径暴露给下游（镜像上传 nexus3）。运行时基础镜像由入参 build-runtime-base-image 决定（java-runtime-base:temurin-8 / 17，须与构建 JDK 版本对应）。注意：本节点只做『打包装镜像』，不重新编译——编译由上游 maven-build 完成。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: java-build-image
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  # 声明本模板依赖的卷。
+  # 说明：当父 Workflow 通过 templateRef 调用本模板时，Argo 不会自动带入这里的 volumes，
+  #       父 Workflow 需在自身的 spec.volumes 中声明同名卷（shared-data）。
+  #       这里保留声明是为了：1) 文档化依赖；2) 支持以 workflowTemplateRef 整体引用或独立测试。
+  volumes:
+    # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    # buildctl 拉私有基础镜像（java-runtime-base）的凭据。
+    # 机制：buildkitd 拉构建期镜像的凭据不由 Pod imagePullSecrets 提供（那是 kubelet 拉容器镜像用的），
+    #       而是由 buildctl 客户端读取本机 docker config（$DOCKER_CONFIG/config.json）经 build session
+    #       转发；dockerconfigjson 类型的 Secret 内容恰为该格式，挂出 + DOCKER_CONFIG 指向即可。
+    - name: docker-config
+      secret:
+        secretName: nexus-registry-credentials
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 1800
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            # default: "{{workflow.name}}"
+            default: "git-sync-qdpkt"
+            description: "本次运行名称，用作镜像 tar 输出目录的隔离前缀（避免并发构建互相覆盖）"
+          - name: build-artifact-path
+            default: "/shared-data/target/git-sync-qdpkt/java-web-demo.jar"
+            description: "上游 maven-build 输出的可执行 jar 绝对路径（在共享 PVC 上）"
+          - name: build-artifact-name
+            default: "java-web-demo"
+            description: "jar 在镜像内的目标文件名（不含扩展名），即 maven-build 的归档产物名"
+          - name: build-image-name
+            default: "java-web-demo/dev"
+            description: "目标镜像名（repo 部分，不含 registry），如 app-name/env"
+          - name: build-image-tag
+            # default: "latest"
+            default: "0.0.1"
+            description: "目标镜像 tag，如 1.0 / revision（时间戳.分支.short）"
+          - name: build-runtime-base-image
+            default: "192.168.10.134:8082/java-runtime-base:temurin-17"
+            description: "运行时基础镜像（最终镜像 FROM 的镜像，内含 Temurin JRE + 时区/证书）。JDK 版本须与上游构建镜像对应：jdk17 应用用 temurin-17，jdk8 用 temurin-8（父流水线以 build-jdk-version 统一派生，见 pipelinetemplate/java-maven-package-deploy-pipeline.yaml）。镜像构建见 docs/构建/自定义镜像构建与推送指南.md"
+          - name: build-java-opts
+            default: ""
+            description: "写入镜像的默认 JAVA_OPTS（如 -Xms512m -Xmx1g）；运行时可在部署侧覆盖 env，无需重打镜像"
+          - name: build-app-port
+            default: "8080"
+            description: "应用监听端口，仅写入 EXPOSE 做文档化，不影响实际监听"
+          - name: buildkit-addr
+            default: "tcp://buildkitd:1234"
+            description: "buildkitd 远程监听地址（remote 模式）；集群内需部署 buildkitd 的 Deployment+Service"
+          - name: buildkit-image
+            default: "moby/buildkit:v0.31.1"
+            description: "buildctl 客户端镜像（自带 buildctl 二进制），需与 buildkitd 版本匹配；国内建议预加载后改 imagePullPolicy: Never"
+          - name: build-image-target-path
+            default: "/shared-data/image"
+            description: "pv 中保存镜像 tar 的根目录（挂在共享 PVC 上，每次 run 在其下建子目录隔离）"
+      outputs:
+        parameters:
+          - name: build-image-tar-path
+            valueFrom:
+              path: /tmp/build-image-tar-path
+          - name: build-image-ref
+            valueFrom:
+              path: /tmp/build-image-ref
+      script:
+        resources:
+          requests:
+            cpu: "0.5"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+        volumeMounts:
+          # 共享存储：读上游 maven-build 的 jar、写镜像 tar。
+          - mountPath: /shared-data/
+            name: shared-data
+          # buildctl 的 docker config（含 nexus3 凭据）：配合 env DOCKER_CONFIG，
+          # 构建期 FROM 192.168.10.134:8082/... 的凭据经 build session 转发给 buildkitd。
+          - mountPath: /docker-config
+            name: docker-config
+            readOnly: true
+        envFrom:
+          # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/error
+          - configMapRef:
+              name: log-config
+        env:
+          # POSIX 时区格式（UTC+8），busybox date 直接解析，不依赖镜像内 tzdata 库
+          - name: TZ
+            value: CST-8
+          # buildctl 从此目录读 config.json（由 nexus-registry-credentials 挂出），
+          # 把 nexus3 凭据经 build session 转发给 buildkitd（拉私有基础镜像用）。
+          - name: DOCKER_CONFIG
+            value: /docker-config
+        # 运行 buildctl 客户端（在 moby/buildkit 镜像里）。
+        # 关键：buildctl 处于 remote 模式时，读取的是『本 Pod 的本地文件系统（PVC）』并把上下文流式发给 buildkitd，
+        #       故 buildkitd 不需要挂 PVC；本 Pod 负责读 jar、写 tar。
+        image: "{{inputs.parameters.buildkit-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ sh ]
+        source: |
+          set -eu
+
+          # ---------- 日志函数（来自 ConfigMap log-config，含时间戳/颜色）----------
+          eval "$LOG_SH"
+
+          # ---------- 错误码（集中定义，语义与 maven-build / go-build-image 保持一致）----------
+          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（jar 不存在等）
+          readonly EXIT_BUILD_ERROR=110      # 产物异常（tar 为空）
+          readonly EXIT_EXTERNAL_ERROR=170   # 外部依赖错误（buildkitd 不可达 / 基础镜像拉取失败）
+
+          # ---------- 入参 -> shell 变量 ----------
+          artifact_path="{{inputs.parameters.build-artifact-path}}"
+          artifact_name="{{inputs.parameters.build-artifact-name}}"
+          image_name="{{inputs.parameters.build-image-name}}"
+          image_tag="{{inputs.parameters.build-image-tag}}"
+          image_target_path="{{inputs.parameters.build-image-target-path}}"
+          base_image="{{inputs.parameters.build-runtime-base-image}}"
+          java_opts="{{inputs.parameters.build-java-opts}}"
+          app_port="{{inputs.parameters.build-app-port}}"
+          buildkit_addr="{{inputs.parameters.buildkit-addr}}"
+          run_name="{{inputs.parameters.pipeline-run-name}}"
+
+          # app_port 兜底：入参为空（上游流水线引用了未定义的 workflow 参数会被 Argo 替换为
+          # 空串，显式传空也会覆盖模板 default）时，EXPOSE 变裸指令直接令 Dockerfile 解析失败
+          #（EXPOSE requires at least one argument）。空/非数字一律回落默认端口。
+          case "$app_port" in
+            ''|*[!0-9]*) app_port="8080" ;;
+          esac
+
+          buildctl -v
+
+          # ---------- 1. 校验上游 jar ----------
+          if [ ! -f "$artifact_path" ]; then
+            error "上游 jar 不存在: $artifact_path（请确认 maven-build 是否成功、出参是否正确）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          info "上游 jar: $artifact_path"
+
+          # ---------- 2. 准备构建上下文目录（PVC 上，按 run 隔离）----------
+          ctx_dir="${image_target_path}/${run_name}/ctx"
+          rm -rf "$ctx_dir"
+          mkdir -p "$ctx_dir"
+          # 拷贝 jar 到上下文，构建上下文最小化：只有『jar + Dockerfile』。
+          cp -f "$artifact_path" "${ctx_dir}/${artifact_name}.jar"
+
+          # ---------- 3. 生成运行时 Dockerfile ----------
+          # 设计要点：
+          #   - 时区(tzdata)+ca-certificates 已预装进基础镜像 java-runtime-base，构建期不再 apt install、
+          #     不依赖外网——规避集群内 buildkitd 无全局 IPv6 路由时 apt 源解析失败的问题；
+          #   - 非 root 运行（端口 >1024 无需特权）；
+          #   - ENTRYPOINT 用 sh -c 展开 $JAVA_OPTS（运行时可覆盖），exec java 让 JVM 成为 PID 1，
+          #     直接收 SIGTERM 优雅停机。
+          # 注意：heredoc 未加引号（需展开 ${base_image} 等本脚本变量），因此 $JAVA_OPTS 必须
+          #       写成 \$JAVA_OPTS——它属于【生成的 Dockerfile】运行期变量，不能在这里被展开
+          #       （本脚本 set -u，未转义会直接报 unbound variable）。
+          cat > "${ctx_dir}/Dockerfile" <<EOF
+          # 由 java-build-image 自动生成：把 maven-build 产出的可执行 jar 包装成最小运行镜像
+          #（不再编译、不再装包——时区/证书已内建进基础镜像 java-runtime-base）。
+          FROM ${base_image}
+          RUN groupadd -r app && useradd -r -g app app
+          WORKDIR /app
+          COPY ${artifact_name}.jar /app/${artifact_name}.jar
+          ENV JAVA_OPTS="${java_opts}"
+          USER app
+          EXPOSE ${app_port}
+          ENTRYPOINT ["sh", "-c", "exec java \$JAVA_OPTS -jar /app/${artifact_name}.jar"]
+          EOF
+
+          info "生成的 Dockerfile："
+          sed 's/^/    /' "${ctx_dir}/Dockerfile"
+
+          # ---------- 4. 计算 tar 输出路径 ----------
+          tar_dir="${image_target_path}/${run_name}"
+          mkdir -p "$tar_dir"
+          image_ref="${image_name}:${image_tag}"
+          # 磁盘上的 tar 文件名：把 image_name 里的 / 替换成 -（父流水线传入的是 app-name/env，
+          # 含斜杠；斜杠会被当成目录分隔符，导致 buildctl 的 dest 父目录不存在而报
+          # 'no such file or directory'）。仅影响文件名，tar 内部镜像 ref 仍为 image_name:image_tag。
+          image_file_name="${image_name//\//-}"
+          tar_path="${tar_dir}/${image_file_name}-${image_tag}.tar"
+
+          # ---------- 5. buildctl 构建并导出 docker tar ----------
+          # type=docker,dest=tar：导出 docker 格式 tar，下游既可 docker load，也可被 skopeo 以 docker-archive: 读取推送。
+          info "开始构建镜像 ${image_ref} -> ${tar_path} ..."
+          if ! buildctl --addr "${buildkit_addr}" build \
+              --frontend dockerfile.v0 \
+              --local context="${ctx_dir}" \
+              --local dockerfile="${ctx_dir}" \
+              --progress=plain \
+              --output type=docker,name="${image_ref}",dest="${tar_path}"; then
+            error "镜像构建失败，常见原因：1) buildkitd 不可达（${buildkit_addr}）；2) 基础镜像 ${base_image} 不存在或拉取失败"
+            exit "$EXIT_EXTERNAL_ERROR"
+          fi
+
+          # ---------- 6. 校验产物 ----------
+          if [ ! -s "$tar_path" ]; then
+            error "镜像 tar 未生成或为空: $tar_path"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+          ls -lh "$tar_path"
+
+          # ---------- 7. 写出参 ----------
+          echo -n "$tar_path" > /tmp/build-image-tar-path
+          echo -n "$image_ref" > /tmp/build-image-ref
+          success "java-build-image 完成，镜像 tar: $tar_path（ref: ${image_ref}）"

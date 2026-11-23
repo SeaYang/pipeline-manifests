@@ -1,7 +1,7 @@
-# 方案三：直接调 k8s REST API 部署（go-k8s-deploy-via-api）
+# 方案三：直接调 k8s REST API 部署（k8s-deploy-via-api）
 
 > 清单文件：
-> - [go-k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/go-k8s-deploy-via-api.yaml) —— 用 `curl` 直接打 k8s API（Server-Side Apply + 轮询 status），不用 kubectl、也不用部署服务
+> - [k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/k8s-deploy-via-api.yaml) —— 用 `curl` 直接打 k8s API（Server-Side Apply + 轮询 status），不用 kubectl、也不用部署服务
 >
 > 配套阅读：[方案一 go-k8s-deploy设计.md](./go-k8s-deploy设计.md)（kubectl 直连）、[方案二 go-k8s-deploy-via-service设计.md](./go-k8s-deploy-via-service设计.md)（部署服务代理）
 
@@ -28,7 +28,7 @@ flowchart LR
 
 ## 一、三方案对比（决策矩阵）
 
-| 维度 | 方案一 go-k8s-deploy | 方案二 go-k8s-deploy-via-service | 方案三 go-k8s-deploy-via-api |
+| 维度 | 方案一 go-k8s-deploy | 方案二 go-k8s-deploy-via-service | 方案三 k8s-deploy-via-api |
 | --- | --- | --- | --- |
 | **部署手段** | kubectl CLI（apply + rollout status） | curl 调部署服务 HTTP API | **curl 直调 k8s REST API（SSA + 轮询 status）** |
 | **谁打 k8s API** | Argo Pod（kubectl） | 部署服务 | **Argo Pod（curl）** |
@@ -50,7 +50,7 @@ flowchart LR
 ```mermaid
 flowchart TD
   UP["上游 push-image-nexus3<br/>出参 nexus-image-ref"]
-  subgraph POD["Argo 任务 Pod: go-k8s-deploy-via-api"]
+  subgraph POD["Argo 任务 Pod: k8s-deploy-via-api"]
     B["curl<br/>镜像 curlimages/curl:7.88.1"]
   end
   K[("k8s API Server<br/>本集群")]
@@ -128,7 +128,7 @@ status.availableReplicas == spec.replicas   # 期望副本数都已「就绪」
 
 ---
 
-## 四、模板设计（go-k8s-deploy-via-api）
+## 四、模板设计（k8s-deploy-via-api）
 
 ### 4.1 入参
 
@@ -213,7 +213,7 @@ docker push 192.168.10.134:8082/curl-jq:alpine-3.22
 
 ```shell
 kubectl apply -f rbac/deploy-role.yml     # RBAC（与方案一相同）
-kubectl apply -f basetasktemplate/deploy/go-k8s-deploy-via-api.yaml -n argo
+kubectl apply -f basetasktemplate/deploy/k8s-deploy-via-api.yaml -n argo
 ```
 
 ---
@@ -225,7 +225,7 @@ kubectl apply -f basetasktemplate/deploy/go-k8s-deploy-via-api.yaml -n argo
 ```yaml
 - name: deploy
   depends: push
-  templateRef: { name: go-k8s-deploy-via-api, template: entrypoint }   # ← 换成方案三模板
+  templateRef: { name: k8s-deploy-via-api, template: entrypoint }   # ← 换成方案三模板
   arguments:
     parameters:
       - name: image-ref
@@ -268,4 +268,4 @@ kubectl apply -f basetasktemplate/deploy/go-k8s-deploy-via-api.yaml -n argo
 - [deploy-role.yml](../../rbac/deploy-role.yml) —— RBAC（方案三与方案一相同）
 - [nexus3搭建.md](../../环境搭建/制品仓库/nexus3搭建.md) / [docker_v28.2.2.md](../../环境搭建/docker/docker_v28.2.2.md) —— 节点 insecure-registries 前置条件
 - 外部：[Server-Side Apply 文档](https://kubernetes.io/docs/reference/using-api/server-side-apply/)、[Accessing the API from a Pod（in-cluster）](https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/)、[Deployment status 字段](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.23/#deploymentstatus-v1-apps)
-- 清单文件：[go-k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/go-k8s-deploy-via-api.yaml)
+- 清单文件：[k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/k8s-deploy-via-api.yaml)

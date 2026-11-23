@@ -75,9 +75,9 @@ pipeline-manifests/
 - **pvc/** — 基于 NFS 的共享存储 PV/PVC，跨 Pod 传递构建产物
 - **rbac/** — RBAC 权限配置，包括部署角色的 Role/RoleBinding（`deploy-role.yml`，供部署节点操作 K8s 资源）与 Argo Server 节点指标读取权限（`argo-server-node-metrics-reader.yml`）
 
-### dockerfile（运行时基础镜像）
+### dockerfile（自定义镜像）
 
-存放运行时基础镜像的 Dockerfile，例如 `go-runtime-base.Dockerfile` 基于 alpine 预装 tzdata + ca-certificates + 上海时区，供 go-build-image 生成的运行镜像直接 FROM。
+存放自定义镜像的 Dockerfile（一个目录一个镜像 tag：`<镜像名>/<tag>/Dockerfile`）。运行时底座：`go-runtime-base/alpine-3.22`（Go 静态二进制）、`java-runtime-base/temurin-{8,17}`（Java JRE）；构建容器：`maven-ci/3.9.9-temurin-{8,17}`。构建/推送见 docs/构建/自定义镜像构建与推送指南.md。
 
 ### testtemplate（测试模板）
 
@@ -89,7 +89,7 @@ pipeline-manifests/
 |------|------|
 | **代码** | [git-sync 设计](docs/代码/git-sync设计.md) |
 | **构建** | [go-build 设计](docs/构建/go-build设计.md)、[镜像构建与推送设计](docs/构建/镜像构建与推送设计.md) |
-| **部署** | [go-k8s-deploy 设计](docs/部署/go-k8s-deploy设计.md)、[via-service 设计](docs/部署/go-k8s-deploy-via-service设计.md)、[via-api 设计](docs/部署/go-k8s-deploy-via-api设计.md) |
+| **部署** | [go-k8s-deploy 设计](docs/部署/go-k8s-deploy设计.md)、[via-service 设计](docs/部署/go-k8s-deploy-via-service设计.md)、[via-api 设计](docs/部署/k8s-deploy-via-api设计.md) |
 | **存储** | [基于 NFS 的 PV/PVC 共享存储搭建](docs/存储/基于NFS的PV-PVC共享存储搭建.md) |
 | **工具** | [Go 运行时基础镜像构建](docs/工具/go运行时基础镜像构建.md) |
 | **流水线模板** | [go-cicd-pipeline 设计](docs/流水线模板/go-cicd-pipeline设计.md) |
@@ -106,7 +106,7 @@ flowchart LR
     B --> C["2.5 push-raw-nexus3<br/>上传原始制品"]
     B --> D["3. go-build-image<br/>打包运行镜像 tar"]
     D --> E["4. push-image-nexus3<br/>推送镜像到 Nexus3"]
-    C --> F["5. go-k8s-deploy-via-api<br/>部署到 K8s"]
+    C --> F["5. k8s-deploy-via-api<br/>部署到 K8s"]
     E --> F
 ```
 
@@ -193,7 +193,7 @@ argo submit --from workflowtemplate/go-cicd-pipeline \
 | 需求 | 做法 |
 |------|------|
 | **构建不同项目** | 修改 `app-name`、`git-url`、`git-branch` 等参数 |
-| **切换部署方案** | 将流水线中 `go-k8s-deploy-via-api` 的 `templateRef.name` 改为 `go-k8s-deploy`（kubectl）或 `go-k8s-deploy-via-service`（部署服务） |
+| **切换部署方案** | 将流水线中 `k8s-deploy-via-api` 的 `templateRef.name` 改为 `go-k8s-deploy`（kubectl）或 `go-k8s-deploy-via-service`（部署服务） |
 | **新增测试节点** | 在 DAG 中添加 task，`depends: go-build`，编写对应的 basetasktemplate |
 | **并行上传制品** | 参考 `push-raw-nexus3` 与 `go-build-image` 的并行编排方式 |
 | **新增语言支持** | 在 `basetasktemplate/build/` 下新增对应语言的编译模板，复用 `push-image-nexus3` 和部署模板 |

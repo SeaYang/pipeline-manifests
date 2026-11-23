@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: pipeline
     kubernetes.io/os: linux
   annotations:
-    app.kubernetes.io/description: "Go 应用全链路 CICD 流水线（DAG）：git-sync 拉源码并算版本元数据 → go-build 编译静态二进制 → go-build-image 用 buildkitd 打成运行镜像 tar → push-image-nexus3 用 skopeo 推送到 nexus3 → go-k8s-deploy-via-api 直调 k8s API（SSA + rollout 轮询）部署。五个子任务以 templateRef 引用 basetasktemplate 下已发布的 WorkflowTemplate，本清单只做编排与参数衔接。"
+    app.kubernetes.io/description: "Go 应用全链路 CICD 流水线（DAG）：git-sync 拉源码并算版本元数据 → go-build 编译静态二进制 → go-build-image 用 buildkitd 打成运行镜像 tar → push-image-nexus3 用 skopeo 推送到 nexus3 → k8s-deploy-via-api 直调 k8s API（SSA + rollout 轮询）部署。五个子任务以 templateRef 引用 basetasktemplate 下已发布的 WorkflowTemplate，本清单只做编排与参数衔接。"
 spec:
   workflowMetadata:
     labels:
@@ -19,7 +19,7 @@ spec:
   entrypoint: main
   # 卷声明：通过 templateRef 调用子任务时，Argo 不会带入子模板 spec.volumes 里的卷，
   #           父流水线必须在自身 spec.volumes 中声明同名卷（shared-data / gitlab-ssh）。
-  # go-k8s-deploy-via-api 不挂 PVC（用 in-cluster SA token + CA 认证），这里声明不影响它。
+  # k8s-deploy-via-api 不挂 PVC（用 in-cluster SA token + CA 认证），这里声明不影响它。
   volumes:
     # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
     - name: shared-data
@@ -29,6 +29,14 @@ spec:
     - name: gitlab-ssh
       secret:
         secretName: gitlab-ssh-secret
+    # buildctl 拉私有基础镜像（go-runtime-base）的凭据：
+    # go-build-image 模板内已声明同名卷并设 DOCKER_CONFIG（templateRef 不传播卷，此处兜底）。
+    - name: docker-config
+      secret:
+        secretName: nexus-registry-credentials
+        items:
+          - key: .dockerconfigjson
+            path: config.json
   arguments:
     parameters:
       # ======================== 应用与源码（必填）========================
@@ -61,7 +69,7 @@ spec:
   templates:
     - name: main
       dag:
-        # 线性依赖链：git-sync → go-build → go-build-image → push-image-nexus3 → go-k8s-deploy-via-api
+        # 线性依赖链：git-sync → go-build → go-build-image → push-image-nexus3 → k8s-deploy-via-api
         # 每步消费上一步的 output parameter。采用 DAG（而非 steps）便于后续插入并行/旁路节点（单测、集成测试、通知等）。
         tasks:
           # ============ 1. 代码同步与版本元数据 ============
@@ -189,10 +197,10 @@ spec:
 
           # ============ 5. 部署到 k8s（直调 API + SSA + rollout 轮询）============
           # 同时依赖 push-image-nexus3 和 push-raw-nexus3，确保部署前镜像和原始制品都已上传回传完成。
-          - name: go-k8s-deploy-via-api
+          - name: k8s-deploy-via-api
             depends: push-image-nexus3 && push-raw-nexus3
             templateRef:
-              name: go-k8s-deploy-via-api
+              name: k8s-deploy-via-api
               template: entrypoint
             arguments:
               parameters:

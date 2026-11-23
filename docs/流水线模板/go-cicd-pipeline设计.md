@@ -11,7 +11,7 @@
 整条流水线的拓扑是一条线性依赖链：
 
 ```
-git-sync ──> go-build ──> go-build-image ──> push-image-nexus3 ──> go-k8s-deploy-via-api
+git-sync ──> go-build ──> go-build-image ──> push-image-nexus3 ──> k8s-deploy-via-api
  (拉源码)    (编译二进制)   (打运行镜像 tar)    (推到 nexus3)        (直调 k8s API 部署)
 ```
 
@@ -21,7 +21,7 @@ git-sync ──> go-build ──> go-build-image ──> push-image-nexus3 ─�
 | `go-build` | 在 Go 工具链容器里把源码编译成静态二进制，落到 PVC | [go-build.yaml](../../basetasktemplate/build/go-build.yaml) / [go-build设计](../构建/go-build设计.md) |
 | `go-build-image` | 用 buildkitd 把二进制包装成最小运行镜像，导出 docker tar | [go-build-image.yaml](../../basetasktemplate/build/go-build-image.yaml) |
 | `push-image-nexus3` | 用 skopeo 把 docker tar 推送到 nexus3 docker-hosted 仓库 | [push-image-nexus3.yaml](../../basetasktemplate/nexus3/push-image-nexus3.yaml) / [镜像构建与推送设计](../构建/镜像构建与推送设计.md) |
-| `go-k8s-deploy-via-api` | 直调 k8s API（Server-Side Apply）创建/更新 Deployment+Service，轮询就绪 | [go-k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/go-k8s-deploy-via-api.yaml) / [部署设计](../部署/go-k8s-deploy-via-api设计.md) |
+| `k8s-deploy-via-api` | 直调 k8s API（Server-Side Apply）创建/更新 Deployment+Service，轮询就绪 | [k8s-deploy-via-api.yaml](../../basetasktemplate/deploy/k8s-deploy-via-api.yaml) / [部署设计](../部署/k8s-deploy-via-api设计.md) |
 
 运行环境：k8s v1.23.3 + Argo Workflows v3.4.8 + 基于 NFS 的共享 PVC（`nfs-pvc`），全部任务在 `argo` 命名空间。
 
@@ -42,7 +42,7 @@ git-sync ──> go-build ──> go-build-image ──> push-image-nexus3 ─�
 
 ## 三、整体架构
 
-所有构建相关 Pod（git-sync / go-build / go-build-image / push-image-nexus3）挂载**同一个 NFS PVC** 到 `/shared-data`，文件系统层面天然共享，节点间无需显式传文件——只传「路径」即可。`go-k8s-deploy-via-api` 是唯一不挂 PVC 的节点（它用 in-cluster ServiceAccount token + CA 直连 k8s API）。
+所有构建相关 Pod（git-sync / go-build / go-build-image / push-image-nexus3）挂载**同一个 NFS PVC** 到 `/shared-data`，文件系统层面天然共享，节点间无需显式传文件——只传「路径」即可。`k8s-deploy-via-api` 是唯一不挂 PVC 的节点（它用 in-cluster ServiceAccount token + CA 直连 k8s API）。
 
 ```mermaid
 flowchart TD
@@ -54,7 +54,7 @@ flowchart TD
         T2["go-build<br/>编译静态二进制"]
         T3["go-build-image<br/>打运行镜像 tar"]
         T4["push-image-nexus3<br/>推送到 nexus3"]
-        T5["go-k8s-deploy-via-api<br/>部署到 k8s<br/>(不挂 PVC)"]
+        T5["k8s-deploy-via-api<br/>部署到 k8s<br/>(不挂 PVC)"]
         T1 --> T2 --> T3 --> T4 --> T5
     end
 
@@ -96,7 +96,7 @@ flowchart TD
 | GitLab SSH Secret | `gitlab-ssh-secret`（git-sync 拉私有仓用） | `secrets/gitlab-ssh-secret.yaml` |
 | Nexus3 | docker-hosted 仓库（HTTP 8082）+ 账号 | [nexus3搭建](../../环境搭建/制品仓库/nexus3搭建.md) |
 | Nexus 凭据 Secret | `nexus-credentials`（key: username/password，推送用） | 见 [镜像构建与推送设计](../构建/镜像构建与推送设计.md) |
-| imagePullSecret | `nexus-registry-credentials`（部署侧拉私有镜像用） | 见 [go-k8s-deploy-via-api设计](../部署/go-k8s-deploy-via-api设计.md) |
+| imagePullSecret | `nexus-registry-credentials`（部署侧拉私有镜像用） | 见 [k8s-deploy-via-api设计](../部署/k8s-deploy-via-api设计.md) |
 | buildkitd | 集群内 `Deployment+Service`，`tcp://buildkitd:1234` | [go-build-image.yaml](../../basetasktemplate/build/go-build-image.yaml) |
 | 运行时基础镜像 | `192.168.10.134:8082/go-runtime-base:alpine-3.22` | [go运行时基础镜像构建](../工具/go运行时基础镜像构建.md) |
 | deploy-role（RBAC） | argo SA 对 deployment/service 的读写权限 | `rbac/deploy-role.yml` |
@@ -116,7 +116,7 @@ flowchart LR
     A["git-sync<br/>(无依赖)"] --> B["go-build"]
     B --> C["go-build-image"]
     C --> D["push-image-nexus3"]
-    D --> E["go-k8s-deploy-via-api"]
+    D --> E["k8s-deploy-via-api"]
 ```
 
 每个 task 以 `templateRef` 引用同名 WorkflowTemplate 的 `entrypoint`，把上游 task 的 output parameter 透传为下游的 input parameter。线性链上每步都消费上一步的关键产物路径/元数据（见第六节）。
@@ -136,7 +136,7 @@ flowchart LR
 | `git-sync.build-artifact-name` | `go-build-image.build-image-tag` | 镜像 tag（复用 revision） |
 | `go-build.build-artifact-path` | `go-build-image.build-artifact-path` | 二进制绝对路径 |
 | `go-build-image.build-image-tar-path` | `push-image-nexus3.build-image-tar-path` | docker tar 路径 |
-| `push-image-nexus3.nexus-image-ref` | `go-k8s-deploy-via-api.image-ref` | 最终部署的完整镜像 ref |
+| `push-image-nexus3.nexus-image-ref` | `k8s-deploy-via-api.image-ref` | 最终部署的完整镜像 ref |
 
 > `pipeline-run-name` 在 git-sync / go-build / go-build-image 三处统一取 `{{workflow.name}}`，保证各节点产物落在 PVC 上的同一个 run 子目录，天然并发隔离。
 
@@ -253,9 +253,9 @@ git-sync 是唯一算「版本号」的节点。它的 `build-artifact-name`（=
 | go-build | 2 | 2Gi | 1800s |
 | go-build-image | 1 | 1Gi | 1800s |
 | push-image-nexus3 | 0.5 | 512Mi | 900s |
-| go-k8s-deploy-via-api | 0.3 | 256Mi | 900s |
+| k8s-deploy-via-api | 0.3 | 256Mi | 900s |
 
-全部 `nodeSelector: kubernetes.io/os: linux`，`serviceAccountName: argo`。线性链的总耗时≈各节点耗时之和（无并行），最重的环节是 `go-build`（编译）与 `go-k8s-deploy-via-api`（rollout 轮询）。
+全部 `nodeSelector: kubernetes.io/os: linux`，`serviceAccountName: argo`。线性链的总耗时≈各节点耗时之和（无并行），最重的环节是 `go-build`（编译）与 `k8s-deploy-via-api`（rollout 轮询）。
 
 ---
 
@@ -288,7 +288,7 @@ kubectl apply -f basetasktemplate/code/git-sync.yaml                -n argo
 kubectl apply -f basetasktemplate/build/go-build.yaml               -n argo
 kubectl apply -f basetasktemplate/build/go-build-image.yaml         -n argo
 kubectl apply -f basetasktemplate/nexus3/push-image-nexus3.yaml     -n argo
-kubectl apply -f basetasktemplate/deploy/go-k8s-deploy-via-api.yaml -n argo
+kubectl apply -f basetasktemplate/deploy/k8s-deploy-via-api.yaml -n argo
 
 # 6. 本流水线模板
 kubectl apply -f pipelinetemplate/go-cicd-pipeline.yaml -n argo
@@ -339,7 +339,7 @@ argo logs @latest -n argo                 # 查看日志（失败节点会打印
 kubectl -n argo get deploy,svc -l app=my-app   # 部署完成后核对产物
 ```
 
-部署成功后，`go-k8s-deploy-via-api` 的 output `deploy-status` 为 `SUCCEEDED`，`deploy-service-clusterip` 给出 Service ClusterIP。
+部署成功后，`k8s-deploy-via-api` 的 output `deploy-status` 为 `SUCCEEDED`，`deploy-service-clusterip` 给出 Service ClusterIP。
 
 ---
 
@@ -361,6 +361,6 @@ kubectl -n argo get deploy,svc -l app=my-app   # 部署完成后核对产物
 
 ## 十二、参考资料
 
-- 子任务设计：[git-sync设计](../代码/git-sync设计.md) · [go-build设计](../构建/go-build设计.md) · [镜像构建与推送设计](../构建/镜像构建与推送设计.md) · [go-k8s-deploy-via-api设计](../部署/go-k8s-deploy-via-api设计.md)
+- 子任务设计：[git-sync设计](../代码/git-sync设计.md) · [go-build设计](../构建/go-build设计.md) · [镜像构建与推送设计](../构建/镜像构建与推送设计.md) · [k8s-deploy-via-api设计](../部署/k8s-deploy-via-api设计.md)
 - 环境：[基于NFS的PV-PVC共享存储搭建](../存储/基于NFS的PV-PVC共享存储搭建.md) · [go运行时基础镜像构建](../工具/go运行时基础镜像构建.md) · [argo-workflows搭建](../../环境搭建/argo-workflows/v3.4.8.md) · [k8s搭建](../../环境搭建/k8s/v1.23.3.md)
 - 清单文件：[go-cicd-pipeline.yaml](../../pipelinetemplate/go-cicd-pipeline.yaml)

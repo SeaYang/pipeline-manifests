@@ -1,7 +1,7 @@
 # Go 运行时基础镜像（go-runtime-base）构建指南
 
 > 相关清单：
-> - [dockerfile/go-runtime-base.Dockerfile](../../dockerfile/go-runtime-base.Dockerfile) —— 基础镜像构建文件
+> - [dockerfile/go-runtime-base/alpine-3.22/Dockerfile](../../dockerfile/go-runtime-base/alpine-3.22/Dockerfile) —— 基础镜像构建文件
 > - [basetasktemplate/build/go-build-image.yaml](../../basetasktemplate/build/go-build-image.yaml) —— 引用本基础镜像的镜像构建模板
 
 ---
@@ -75,7 +75,7 @@ cd /path/to/pipeline-manifests   # 进入仓库根目录（Dockerfile 上下文�
 
 # ① 跨架构构建，直接导出为 docker 格式 tar（不落本地 daemon）
 docker buildx build --platform linux/arm64 \
-    -f dockerfile/go-runtime-base.Dockerfile \
+    -f dockerfile/go-runtime-base/alpine-3.22/Dockerfile \
     -t 192.168.10.134:8082/go-runtime-base:alpine-3.22 \
     --output type=docker,dest=/tmp/go-runtime-base-alpine-3.22.tar \
     .
@@ -107,7 +107,7 @@ cd /path/to/pipeline-manifests
 
 # ① 构建（显式锁架构；arm64 原生机上是原生构建，amd64 机上靠 buildkit+binfmt 跨架构）
 docker build --platform linux/arm64 \
-    -f dockerfile/go-runtime-base.Dockerfile \
+    -f dockerfile/go-runtime-base/alpine-3.22/Dockerfile \
     -t 192.168.10.134:8082/go-runtime-base:alpine-3.22 \
     .
 
@@ -127,7 +127,7 @@ docker push 192.168.10.134:8082/go-runtime-base:alpine-3.22
 
 ```bash
 cd /path/to/pipeline-manifests
-docker build -f dockerfile/go-runtime-base.Dockerfile \
+docker build -f dockerfile/go-runtime-base/alpine-3.22/Dockerfile \
     -t 192.168.10.134:8082/go-runtime-base:alpine-3.22 .
 docker push 192.168.10.134:8082/go-runtime-base:alpine-3.22   # 仍需 insecure registry（同方式二）
 ```
@@ -216,4 +216,4 @@ A：把 Dockerfile 的 `FROM` 改成 `192.168.10.134:8082/alpine:3.22`（nexus3 
 - [镜像构建与推送设计.md](../构建/镜像构建与推送设计.md) —— §4.2 基础镜像走本地 nexus3、§5.4 自动生成 Dockerfile 的设计
 - [nexus3搭建.md](../../环境搭建/制品仓库/nexus3搭建.md) —— nexus3 docker-hosted 仓库搭建、镜像上传拉取、insecure registry 配置
 - [buildkitd.yaml](../../basetasktemplate/tools/buildkitd.yaml) —— buildkitd 部署（含 nexus3 HTTP 仓库声明）
-- 清单：[go-runtime-base.Dockerfile](../../dockerfile/go-runtime-base.Dockerfile)、[go-build-image.yaml](../../basetasktemplate/build/go-build-image.yaml)
+- 清单：[go-runtime-base Dockerfile](../../dockerfile/go-runtime-base/alpine-3.22/Dockerfile)、[go-build-image.yaml](../../basetasktemplate/build/go-build-image.yaml)

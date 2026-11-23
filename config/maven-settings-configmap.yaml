@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: maven-settings-configmap
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: maven-settings-configmap
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+data:
+  # maven-build 任务模板的 settings.xml：
+  # - 依赖源走自建 nexus3 maven-public（group 仓，聚合 central 代理 + releases/snapshots 私有构件）。
+  #   原因：集群 Pod 无法解析外网域名（maven.aliyun.com: Name or service not known，出网受限），
+  #         nexus3 在内网 IP 上，Pod 直连无 DNS/外网依赖；maven-public 匿名可读（拉取无需认证）。
+  # - 阿里云源保留为注释备用（构建机等可出网环境用）；
+  # - SDK 构件发布（mvn deploy → maven-releases / maven-snapshots）的推送凭据见
+  #   docs/构建/maven-build设计.md 第九节仓库规划；模板侧零改动（挂载点与文件名不变）。
+  settings.xml: |
+    <?xml version="1.0" encoding="UTF-8"?>
+    <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+              xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+              xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+      <mirrors>
+        <!-- 当前：自建 nexus3（内网直连，集群内可用；匿名拉取） -->
+        <mirror>
+          <id>nexus-maven-public</id>
+          <mirrorOf>*</mirrorOf>
+          <name>nexus3 maven-public</name>
+          <url>http://192.168.10.134:8081/repository/maven-public/</url>
+        </mirror>
+
+        <!-- 备用：阿里云公共代理仓（构建机等可出网环境）
+        <mirror>
+          <id>aliyun-public</id>
+          <mirrorOf>*</mirrorOf>
+          <name>Aliyun Public Repository</name>
+          <url>https://maven.aliyun.com/repository/public</url>
+        </mirror>
+        -->
+      </mirrors>
+      <!--
+      SDK 构件发布（mvn deploy）时放开（账号建议建在 Secret 而非明文 ConfigMap，
+      或使用 nexus 的 deployment 账号）：
+      <servers>
+        <server>
+          <id>nexus-maven-public</id>
+          <username>deployment</username>
+          <password>******</password>
+        </server>
+      </servers>
+      -->
+    </settings>

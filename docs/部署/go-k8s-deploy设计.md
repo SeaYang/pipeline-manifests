@@ -6,7 +6,7 @@
 >
 > 📌 **本文为方案一（直连 kubectl 部署）**。另有两种备选：
 > - **方案二** [go-k8s-deploy-via-service设计.md](./go-k8s-deploy-via-service设计.md) —— 调用自研「部署服务」HTTP API 间接部署（凭证收敛、多集群，真实 CD 方向）
-> - **方案三** [go-k8s-deploy-via-api设计.md](./go-k8s-deploy-via-api设计.md) —— 用 curl 直接调 k8s REST API（SSA + 轮询 status，去掉 kubectl 依赖，权限模型与本方案相同）
+> - **方案三** [k8s-deploy-via-api设计.md](./k8s-deploy-via-api设计.md) —— 用 curl 直接调 k8s REST API（SSA + 轮询 status，去掉 kubectl 依赖，权限模型与本方案相同）
 >
 > 三者入参同名，在父 Workflow 里互换 `templateRef` 即可切换。
 

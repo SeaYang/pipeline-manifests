@@ -26,6 +26,17 @@ spec:
     - name: shared-data
       persistentVolumeClaim:
         claimName: nfs-pvc
+    # buildctl 拉私有基础镜像（go-runtime-base）的凭据。
+    # 机制：buildkitd 拉构建期镜像的凭据不由 Pod imagePullSecrets 提供（那是 kubelet 拉容器镜像用的），
+    #       而是由 buildctl 客户端读取本机 docker config（$DOCKER_CONFIG/config.json）经 build session
+    #       转发；dockerconfigjson 类型的 Secret 内容恰为该格式，挂出 + DOCKER_CONFIG 指向即可。
+    # 背景：nexus3 docker-hosted 开启 Force basic authentication 后匿名拉取失效（401）。
+    - name: docker-config
+      secret:
+        secretName: nexus-registry-credentials
+        items:
+          - key: .dockerconfigjson
+            path: config.json
   templates:
     - name: entrypoint
       activeDeadlineSeconds: 1800
@@ -85,6 +96,11 @@ spec:
           # 共享存储：读上游 go-build 的二进制、写镜像 tar。
           - mountPath: /shared-data/
             name: shared-data
+          # buildctl 的 docker config（含 nexus3 凭据）：配合 env DOCKER_CONFIG，
+          # 构建期 FROM 192.168.10.134:8082/... 的凭据经 build session 转发给 buildkitd。
+          - mountPath: /docker-config
+            name: docker-config
+            readOnly: true
         envFrom:
           # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/error
           - configMapRef:
@@ -93,6 +109,10 @@ spec:
           # POSIX 时区格式（UTC+8），busybox date 直接解析，不依赖镜像内 tzdata 库
           - name: TZ
             value: CST-8
+          # buildctl 从此目录读 config.json（由 nexus-registry-credentials 挂出），
+          # 把 nexus3 凭据经 build session 转发给 buildkitd（拉私有基础镜像用）。
+          - name: DOCKER_CONFIG
+            value: /docker-config
         # 运行 buildctl 客户端（在 moby/buildkit 镜像里）。
         # 关键：buildctl 处于 remote 模式时，读取的是『本 Pod 的本地文件系统（PVC）』并把上下文流式发给 buildkitd，
         #       故 buildkitd 不需要挂 PVC；本 Pod 负责读二进制、写 tar。
