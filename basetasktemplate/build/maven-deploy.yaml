@@ -1,0 +1,286 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: maven-deploy
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: maven-deploy
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "Java SDK 发布底座：在上游 git-sync 同步的源码上执行 mvn deploy，把构件按原始 Maven 坐标发布到 nexus3 的 maven 仓库（-SNAPSHOT → maven-snapshots，否则 → maven-releases），供其他项目 <dependency> 引用。deploy-context-path 指定 mvn 执行目录，deploy-module-path 指定发布目标：两者指向同一目录即整树发布，否则 -pl 单模块（可选 -am 连带上游）。构建镜像与 maven-build 同源（maven-ci:3.9.9-temurin-{8,17}），换 tag 切 JDK。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: maven-deploy
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  # 拉取私有构建镜像（maven-ci）的凭据（与 maven-build 一致）。
+  # 注意：imagePullSecrets 是 WorkflowSpec 级字段，写在 templates[] 里会被 API server 静默剪除。
+  # 被 templateRef 调用时不随子模板传播到父 Workflow，由父流水线的 spec.imagePullSecrets 兜底。
+  imagePullSecrets:
+    - name: nexus-registry-credentials
+  entrypoint: entrypoint
+  # 声明本模板依赖的卷。父 Workflow 通过 templateRef 调用时需在自身 spec.volumes 声明同名卷。
+  volumes:
+    # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    # Maven 私服配置（settings.xml 见 config/maven-settings-configmap.yaml，含上传凭证 <servers>）
+    - name: maven-settings
+      configMap:
+        name: maven-settings-configmap
+        items:
+          - key: settings.xml
+            path: settings.xml
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 1800
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: build-workspace-path
+            description: "工作区根目录（上游 git-sync 的同名出参，直接透传）；deploy-context-path / deploy-module-path 都相对此目录解析"
+          - name: deploy-context-path
+            default: "."
+            description: "mvn 的执行目录（Reactor 根），相对工作区根，由前端 git 树选目录产出（如 .、./proj-a）。仓库根无 pom.xml 时选具体项目目录。模板不做找根；兼容直接选 pom.xml（取所在目录）。默认 . 即仓库根"
+          - name: deploy-module-path
+            default: "."
+            description: "发哪个目录，同样相对工作区根、由 git 树选目录产出（如 ./proj-a/api）。两个路径指向同一目录 = 整树发布（不加 -pl）；不同 = 单模块，模板自动换算成相对执行目录的 -pl 路径。判定基于规范化后的物理路径，与写法无关"
+          - name: deploy-with-dependencies
+            default: "false"
+            description: "两个路径不同（单模块）时生效：true 时追加 -am，连带 Reactor 内上游模块（依赖 + 继承链）。两个路径指向同一目录（整树）时忽略"
+          - name: build-maven-image
+            default: "192.168.10.134:8082/maven-ci:3.9.9-temurin-17"
+            description: "构建容器镜像（内含 JDK+Maven），与 maven-build 同名入参。jdk8 项目换 192.168.10.134:8082/maven-ci:3.9.9-temurin-8"
+          - name: deploy-append-args
+            default: ""
+            description: "追加到 mvn 命令尾部的参数（逃生舱），如 -P release、-Dmaven.javadoc.skip=true；会被黑名单校验，禁止覆盖 -s/-f/-pl 等"
+      outputs:
+        parameters:
+          - name: deploy-artifact-ids
+            valueFrom:
+              path: /tmp/deploy-artifact-ids
+          - name: deploy-artifact-count
+            valueFrom:
+              path: /tmp/deploy-artifact-count
+          - name: deploy-target-repo
+            valueFrom:
+              path: /tmp/deploy-target-repo
+      script:
+        resources:
+          requests:
+            cpu: "0.5"
+            memory: "1Gi"
+          limits:
+            cpu: "2"
+            memory: "4Gi"
+        volumeMounts:
+          # 共享存储：读上游 git-sync 的源码。
+          - mountPath: /shared-data/
+            name: shared-data
+          # Maven 私服配置：单文件挂载（subPath），不遮盖 /root/.m2 目录本身。
+          - mountPath: /root/.m2/settings.xml
+            subPath: settings.xml
+            name: maven-settings
+          # 依赖缓存：与 maven-build 共用 PVC 上的本地仓库，二次构建大幅提速。
+          - mountPath: /root/.m2/repository
+            subPath: maven-repository
+            name: shared-data
+        envFrom:
+          # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/warn/error
+          - configMapRef:
+              name: log-config
+          # nexus3 maven 根地址 NEXUS_MAVEN_URL（平台级配置，与 pipeline-server-config 同一模式）
+          - configMapRef:
+              name: nexus-config
+        env:
+          # 镜像内已预置 tzdata 并写入 /etc/localtime（Asia/Shanghai）
+          - name: TZ
+            value: Asia/Shanghai
+        image: "{{inputs.parameters.build-maven-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ bash ]
+        source: |
+          set -euo pipefail
+
+          # ---------- 日志函数（来自 ConfigMap log-config，含时间戳/颜色）----------
+          eval "$LOG_SH"
+
+          # ---------- 错误码（集中定义，语义与 maven-build / go-build / git-sync 一致）----------
+          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误
+          readonly EXIT_BUILD_ERROR=110      # 构建或发布失败
+
+          # ---------- 入参 -> shell 变量 ----------
+          workspace="{{inputs.parameters.build-workspace-path}}"
+          ctx="{{inputs.parameters.deploy-context-path}}"
+          module="{{inputs.parameters.deploy-module-path}}"
+          with_dep="{{inputs.parameters.deploy-with-dependencies}}"
+          append_args="{{inputs.parameters.deploy-append-args}}"
+
+          # ---------- 平台约定（不做成入参，见设计文档 4.3）----------
+          readonly settings="/root/.m2/settings.xml"     # ConfigMap subPath 挂载点
+          readonly releases_repo="maven-releases"        # 必须与 settings.xml <server id> 同名
+          readonly snapshots_repo="maven-snapshots"      # 同上
+
+          # 清理上次可能残留的出参文件（正常每次运行都是新容器，这里只是防御）
+          rm -f /tmp/deploy-artifact-ids /tmp/deploy-artifact-count /tmp/deploy-target-repo /tmp/deploy.log
+
+          # ---------- 解析器：deploy 日志 "Uploaded to" 行 → GAV 清单（第 7 步使用）----------
+          # 实测依据：deployAtEnd=true 下失败时 Uploaded 行为 0；版本取 <artifactId>/<version>/<file> 的目录段
+          cat > /tmp/parse-uploaded.awk <<'AWK'
+          /^\[INFO\] Uploaded to / {
+              line=$0; sub(/^\[INFO\] Uploaded to /, "", line)
+              p=index(line, ": "); repo=substr(line,1,p-1); url=substr(line,p+2)
+              sub(/ \(.*$/, "", url)
+              sub(/^file:\/\/\//, "", url); sub(/^https?:\/\/[^\/]+\//, "", url)
+              n=split(url, s, "/")
+              if (n < 4) next
+              fname=s[n]; version=s[n-1]; aid=s[n-2]
+              if (fname ~ /^maven-metadata/) next
+              start=1
+              for (i=1;i<=n-3;i++) if (s[i]=="repository") start=i+2
+              gid=""
+              for (i=start;i<=n-3;i++) gid=(gid==""?s[i]:gid"."s[i])
+              gav=gid":"aid":"version
+              if (!(gav in seen)) { seen[gav]=1; order[++cnt]=gav"@"repo }
+          }
+          END { out=""; for(i=1;i<=cnt;i++) out=(out==""?order[i]:out","order[i]); print out }
+          AWK
+
+          # ---------- 0. 环境自检 ----------
+          java -version
+          mvn -version
+          if [ ! -f "$settings" ]; then
+            error "settings.xml 不存在: $settings（请检查 ConfigMap maven-settings-configmap 与卷挂载）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          if [ -z "${NEXUS_MAVEN_URL:-}" ]; then
+            error "NEXUS_MAVEN_URL 为空，请检查 ConfigMap nexus-config 与 envFrom 注入"
+            exit "$EXIT_USER_ERROR"
+          fi
+
+          # ---------- 1. 参数校验 ----------
+          # 逃生舱黑名单：这些参数会覆盖模板逻辑（settings / pom 文件 / reactor 范围 / 本地仓库 / 发布目标 / 失败语义）。
+          # -P（profile）不在黑名单里：它是逃生舱的合法用途（4.1 示例 -P release），不影响模板逻辑。
+          # 注意：grep -E 是 POSIX ERE，没有 (?…) 前瞻——"-P?!?" 会被当成"-P 可选 + - 可选"（匹配空串），
+          #       导致任何 append-args 都被拦。不要写这类"看起来像前瞻"的表达式。
+          # $append_args 故意不加引号：先按空白分词，每个 token 单独成行再匹配 ^，
+          #       这样黑名单项无论出现在第几个位置都能命中（加引号则只会检查首个 token）。
+          if printf '%s\n' $append_args | grep -qE '^(-s|-f|-pl|-pl:|-am|-amd|-rf|-Dmaven\.repo\.local=|-Dalt(Snapshot|Release)?DeploymentRepository|-DdeployAtEnd|-Dmaven\.deploy\.skip|-Dmaven\.test\.skip|-DskipTests|-fae|-fn|--fail-at-end|--fail-never|--projects)'; then
+            error "deploy-append-args 含不允许覆盖的参数（-s/-f/-pl/-am/-rf/-Dmaven.repo.local/-Dalt*DeploymentRepository/-DdeployAtEnd/-Dmaven.deploy.skip 等）: $append_args"
+            exit "$EXIT_USER_ERROR"
+          fi
+
+          # ---------- 2. 进入工作区 ----------
+          if ! cd "$workspace"; then
+            error "工作区目录不存在: $workspace（请确认上游 git-sync 是否成功）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          info "工作区根目录: $(pwd)"
+
+          # ---------- 3. 把用户选的两个目录变成 mvn 的执行目录 + 范围参数 ----------
+          # 两个入参都是【相对工作区根】的路径（前端 git 树上选目录产出：.、./proj-a、./proj-a/api …）。
+          #   deploy-context-path = mvn 在哪执行（Reactor 根）
+          #   deploy-module-path  = 发哪个目录；与 context 指向同一目录 = 整树（不加 -pl），否则 = 单模块 -pl ./<相对路径>
+          # 全部用【规范化后的物理路径】比较与换算，不比字符串：
+          #   ./a、a、a/、a//、a/./b、a/b/../b 规范化后是同一个目录；
+          #   -pl 的相对路径 = module 物理路径去掉 context 物理路径前缀（bash 参数展开，不用 sed——sed 的 . 会吞字符）。
+          norm_dir() {  # $1: 相对工作区的目录或 pom.xml 路径 → 输出物理绝对路径；失败返回 1
+            local p="$1"
+            case "$p" in */pom.xml|pom.xml) p=$(dirname "$p") ;; esac
+            [ -z "$p" ] && p="."
+            ( cd "$workspace/$p" 2>/dev/null && pwd -P )
+          }
+          ctx_dir=$(norm_dir "$ctx") || {
+            error "mvn 执行目录不存在: ${ctx}（相对工作区 ${workspace}，请检查 deploy-context-path）"
+            exit "$EXIT_USER_ERROR"
+          }
+          if [ ! -f "$ctx_dir/pom.xml" ]; then
+            error "mvn 执行目录不是 maven 工程（缺 pom.xml）: ${ctx}/pom.xml"
+            error "常见原因：仓库根没有 pom.xml 时，deploy-context-path 应选具体项目目录（如 ./proj-a），而不是 ."
+            exit "$EXIT_USER_ERROR"
+          fi
+          mod_dir=$(norm_dir "$module") || {
+            error "模块目录不存在: ${module}（相对工作区 ${workspace}，请检查 deploy-module-path）"
+            exit "$EXIT_USER_ERROR"
+          }
+
+          run_dir="$ctx_dir"
+          pl_args=""
+          if [ "$ctx_dir" = "$mod_dir" ]; then
+            # 整树：context 的 pom + 全部 <modules> 子模块。不加 -pl（-pl . 只发根模块自己，不是整树）
+            if [ "$with_dep" = "true" ]; then
+              warn "两个路径指向同一目录（整树发布），无需 -am，deploy-with-dependencies=true 已忽略"
+            fi
+          else
+            # 单模块：module 必须在 context 之下，-pl 取相对路径
+            case "$mod_dir" in
+              "$ctx_dir"/*) ;;
+              *)
+                error "模块 ${module} 不在执行目录 ${ctx} 之下，-pl 无法换算相对路径"
+                error "请让 deploy-context-path 选到能聚合该模块的目录（模块的祖先目录）"
+                exit "$EXIT_USER_ERROR"
+                ;;
+            esac
+            rel="${mod_dir#"$ctx_dir"/}"
+            pl_args="-pl ./$rel"
+            if [ "$with_dep" = "true" ]; then pl_args="$pl_args -am"; fi
+          fi
+          cd "$ctx_dir"
+          info "执行目录（Reactor 根）: ${run_dir}"
+          info "范围参数: ${pl_args:-<无，整棵 pom 树>}"
+
+          # ---------- 4. 组装发布目标仓库（版本号路由由 Maven 按 -SNAPSHOT 后缀自动完成）----------
+          # 地址来自 ConfigMap nexus-config（环境变量），不解析 settings.xml：mirror 是"拉依赖"的地址，
+          # deploy 是"上传"的地址，二者只是碰巧同 host，不该互相推导。
+          nexus_url="${NEXUS_MAVEN_URL%/}"
+          alt_args="-DaltSnapshotDeploymentRepository=${snapshots_repo}::${nexus_url}/${snapshots_repo}/ \
+          -DaltReleaseDeploymentRepository=${releases_repo}::${nexus_url}/${releases_repo}/"
+          info "nexus 根地址: ${nexus_url}（ConfigMap nexus-config）"
+          info "snapshot → ${snapshots_repo}   release → ${releases_repo}（按版本号 -SNAPSHOT 后缀自动路由）"
+
+          # ---------- 6. 执行发布 ----------
+          # -fae + -DdeployAtEnd 必须成对：deployAtEnd 保证失败时 0 上传（不留半份），-fae 保证退出码正确
+          # 且一次暴露所有坏模块。不用 -fn（退出码恒 0 → 静默半发布）。
+          info "发布命令: mvn -B clean deploy ${pl_args} ${alt_args} -fae -DdeployAtEnd=true -s ${settings} ${append_args}"
+          # 输出同时落 /tmp/deploy.log：第 7 步从 "Uploaded to" 行解析已发布坐标（事实源），不依赖 Reactor Summary
+          if ! mvn -B -Dmaven.test.skip=true -Dmaven.install.skip=true clean deploy \
+                $pl_args $alt_args -fae -DdeployAtEnd=true -s "$settings" $append_args 2>&1 | tee /tmp/deploy.log; then
+            error "发布失败，请查看上方 Maven 日志。常见原因："
+            error "  1) 编译失败 / 依赖解析失败（模块间依赖请开 deploy-with-dependencies=true）"
+            error "  1a) 同仓库 SNAPSHOT 依赖明明已发布却 Could not find artifact：settings.xml 的 mirror 没开 snapshots（central 默认 snapshots=false，mirror 继承该策略），需在 settings.xml 加 profile 打开 central <snapshots>，见设计文档 6.5"
+            error "  1b) Non-resolvable parent POM：目标的 parent 不在本次 reactor 内（跳级聚合/跨树），先把 deploy-module-path 设为 . 发布 parent 所在目录"
+            error "  2) 401：settings.xml <server id> 与 alt 参数里的仓库名不一致，或账号无上传权限"
+            error "  3) 400：release 版本已存在（nexus 禁止重复部署），请升级版本号后重试"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+
+          # ---------- 7. 解析已发布坐标清单 ----------
+          # 事实源 = deploy 日志里的 "Uploaded to <repoId>: <url> (size at speed)" 行：
+          #   - deployAtEnd=true 下失败时该类行为 0 条（实测），清单天然等于"实际已发布集合"；
+          #   - 版本取 URL 中 <artifactId>/<version>/<file> 的 <version> 目录段（逻辑版本），
+          #     不用带时间戳的文件名（SNAPSHOT 文件名形如 x-1.0.0-20261125.134614-1.jar）；
+          #   - maven-metadata.xml 不是构件，排除；同一 GAV 的 jar/pom/sources 去重为一条。
+          ids=$(awk -f /tmp/parse-uploaded.awk /tmp/deploy.log)
+          count=0
+          if [ -n "$ids" ]; then
+            count=$(printf '%s\n' "$ids" | tr ',' '\n' | wc -l | tr -d ' ')
+          fi
+          if [ "$count" -eq 0 ]; then
+            error "发布命令成功退出但未解析到任何已上传构件，请检查 /tmp/deploy.log 与 alt 参数"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+
+          # ---------- 8. 写出参 ----------
+          # ids = 纯 GAV（groupId:artifactId:version），仓库另见 deploy-target-repo，不混进 ids；
+          # 同一次运行里 SNAPSHOT 与 release 版本可能并存（多模块各自版本不同），target-repo 给出去重后的仓库列表
+          repos=$(printf '%s\n' "$ids" | tr ',' '\n' | sed -n 's/.*@//p' | sort -u | tr '\n' ',' | sed 's/,$//')
+          ids=$(printf '%s\n' "$ids" | tr ',' '\n' | sed 's/@[^@]*$//' | paste -sd, -)
+          echo -n "$ids" > /tmp/deploy-artifact-ids
+          echo -n "$count" > /tmp/deploy-artifact-count
+          echo -n "$repos" > /tmp/deploy-target-repo
+          success "maven-deploy 完成，已发布 ${count} 组坐标 → ${repos}: ${ids}"

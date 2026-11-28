@@ -1,0 +1,132 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: java-maven-sdk-deploy-pipeline
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: java-maven-sdk-deploy-pipeline
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "Java SDK 发布流水线（DAG）：git-sync 拉源码 → maven-deploy 执行 mvn deploy，把构件按原始 Maven 坐标发布到 nexus3 maven 仓库（-SNAPSHOT → maven-snapshots，否则 → maven-releases），供其他项目 <dependency> 引用。不打包镜像、不部署、不回传 pipeline-server（后端暂无 MAVEN 制品类型）。deploy-context-path / deploy-module-path 由前端 git 树选目录产出：两者指向同一目录即整树发布，否则 -pl 单模块（可选 -am 连带上游）。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: java-maven-sdk-deploy-pipeline
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  # 拉取私有构建镜像（maven-ci）的凭据。
+  # workflow 级声明兜底所有 templateRef 子任务 Pod（含 maven-deploy 的 maven-ci 构建镜像）；
+  # Secret 为 dockerconfigjson 类型（type=kubernetes.io/dockerconfigjson，含 Nexus 凭据），
+  # 需存在于 argo namespace。
+  imagePullSecrets:
+    - name: nexus-registry-credentials
+  entrypoint: main
+  # 卷声明：通过 templateRef 调用子任务时，Argo 不会带入子模板 spec.volumes 里的卷，
+  #           父流水线必须在自身 spec.volumes 中声明同名卷（shared-data / maven-settings / gitlab-ssh）。
+  volumes:
+    # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    # Maven 私服配置（见 config/maven-settings-configmap.yaml，含上传凭证 <servers>；templateRef 不传播卷，须在此声明）
+    - name: maven-settings
+      configMap:
+        name: maven-settings-configmap
+        items:
+          - key: settings.xml
+            path: settings.xml
+    # GitLab SSH 凭据（见 secrets/gitlab-ssh-secret.yaml）
+    - name: gitlab-ssh
+      secret:
+        secretName: gitlab-ssh-secret
+  arguments:
+    parameters:
+      # ======================== 源码（必填）================================
+      - name: app-name
+        value: "java-sdk-demo"
+        description: "应用唯一标识（用作 git-sync 的仓库缓存/锁命名前缀，须 DNS-1123）"
+      - name: git-url
+        value: "git@gitlab.com:SeaYang2/java-sdk-demo.git"
+        description: "GitLab 仓库 SSH URL，如 git@gitlab.com:xxx/yyy.git"
+      - name: git-branch
+        value: "master"
+        description: "目标分支（发布 release 时通常为 master/main，SDK 版本以 pom 为准）"
+      # ======================== 发布范围（必填，前端 git 树选目录产出）=================
+      # 两个路径都相对工作区根（git-sync 同步出的仓库根目录）。模板不做任何推断：
+      #   指向同一目录 → 整树发布（不加 -pl）；不同 → 单模块 -pl ./<相对路径>
+      - name: deploy-context-path
+        value: "."
+        description: "mvn 执行目录（Reactor 根），相对工作区根，由前端 git 树选目录产出（如 .、./proj-a）。仓库根无 pom.xml 时选具体项目目录。默认 . 即仓库根"
+      - name: deploy-module-path
+        value: "."
+        description: "发哪个目录，同样相对工作区根、由 git 树选目录产出（如 ./proj-a/api）。与 deploy-context-path 指向同一目录 = 整树发布；不同 = 单模块。两个默认 . 组合 = 仓库根整树"
+      - name: deploy-with-dependencies
+        value: "false"
+        description: "两个路径不同（单模块）时生效：true 追加 -am，连带 Reactor 内上游模块（依赖 + 继承链）。整树时忽略"
+      # ======================== 构建（可选）================================
+      - name: build-jdk-version
+        value: "17"
+        description: "JDK 版本线（8 / 17）。派生构建镜像 maven-ci:3.9.9-temurin-<X>。扩展新版本时需先把对应镜像推入 nexus3"
+      - name: deploy-append-args
+        value: ""
+        description: "追加到 mvn 命令尾部的参数（逃生舱），如 -P release、-Dmaven.javadoc.skip=true；会被黑名单校验，禁止覆盖 -s/-f/-pl/-am/-DdeployAtEnd 等"
+  templates:
+    - name: main
+      dag:
+        # git-sync → maven-deploy
+        # 节点名与 templateRef 引用的模板名保持一致（与应用/Go 流水线惯例相同），UI/日志/出参引用不产生两套名字。
+        tasks:
+          # ============ 1. 代码同步 ============
+          - name: git-sync
+            templateRef:
+              name: git-sync
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                # SDK 不产出 raw/镜像制品，env 只参与 git-sync 的目录命名；固定 none 与 git-sync 默认一致
+                - name: env
+                  value: "none"
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: git-url
+                  value: "{{workflow.parameters.git-url}}"
+                - name: git-branch
+                  value: "{{workflow.parameters.git-branch}}"
+
+          # ============ 2. 发布到 nexus3 maven 仓库 ============
+          - name: maven-deploy
+            depends: git-sync
+            templateRef:
+              name: maven-deploy
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: build-workspace-path
+                  value: "{{tasks.git-sync.outputs.parameters.build-workspace-path}}"
+                - name: deploy-context-path
+                  value: "{{workflow.parameters.deploy-context-path}}"
+                - name: deploy-module-path
+                  value: "{{workflow.parameters.deploy-module-path}}"
+                - name: deploy-with-dependencies
+                  value: "{{workflow.parameters.deploy-with-dependencies}}"
+                # JDK 版本线派生构建镜像：maven-ci:3.9.9-temurin-<X>
+                - name: build-maven-image
+                  value: "192.168.10.134:8082/maven-ci:3.9.9-temurin-{{workflow.parameters.build-jdk-version}}"
+                - name: deploy-append-args
+                  value: "{{workflow.parameters.deploy-append-args}}"
+      # 把发布结果透出到 workflow 级，便于 Argo UI 顶部直接查看 / 外部脚本读取
+      outputs:
+        parameters:
+          - name: deploy-artifact-ids
+            valueFrom:
+              parameter: "{{tasks.maven-deploy.outputs.parameters.deploy-artifact-ids}}"
+          - name: deploy-artifact-count
+            valueFrom:
+              parameter: "{{tasks.maven-deploy.outputs.parameters.deploy-artifact-count}}"
+          - name: deploy-target-repo
+            valueFrom:
+              parameter: "{{tasks.maven-deploy.outputs.parameters.deploy-target-repo}}"

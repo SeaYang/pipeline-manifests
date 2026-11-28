@@ -70,7 +70,7 @@ pipeline-manifests/
 
 ### config / secrets / pvc（基础设施配置）
 
-- **config/** — ConfigMap 配置：`pipeline-server-config`（pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传）、`log-config`（统一日志函数库 LOG_SH，颜色+时间戳，各任务 envFrom 注入后 `eval "$LOG_SH"` 使用）
+- **config/** — ConfigMap 配置：`pipeline-server-config`（pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传）、`nexus-config`（nexus3 maven 仓库根地址 `NEXUS_MAVEN_URL`，maven-deploy 通过 envFrom 注入后拼接上传地址）、`maven-settings-configmap`（Maven 任务共用的 settings.xml，subPath 挂载到 `/root/.m2/settings.xml`：mirror 指 maven-public，`<servers>` 为 deploy 上传凭证）、`log-config`（统一日志函数库 LOG_SH，颜色+时间戳，各任务 envFrom 注入后 `eval "$LOG_SH"` 使用）
 - **secrets/** — 凭据管理，包括 Git 仓库 SSH 私钥、Nexus3 登录凭据等
 - **pvc/** — 基于 NFS 的共享存储 PV/PVC，跨 Pod 传递构建产物
 - **rbac/** — RBAC 权限配置，包括部署角色的 Role/RoleBinding（`deploy-role.yml`，供部署节点操作 K8s 资源）与 Argo Server 节点指标读取权限（`argo-server-node-metrics-reader.yml`）
@@ -88,11 +88,11 @@ pipeline-manifests/
 | 目录 | 文档 |
 |------|------|
 | **代码** | [git-sync 设计](docs/代码/git-sync设计.md) |
-| **构建** | [go-build 设计](docs/构建/go-build设计.md)、[镜像构建与推送设计](docs/构建/镜像构建与推送设计.md) |
+| **构建** | [go-build 设计](docs/构建/go-build设计.md)、[maven-build 设计](docs/构建/maven-build设计.md)、[maven-deploy 设计](docs/构建/maven-deploy设计.md)、[镜像构建与推送设计](docs/构建/镜像构建与推送设计.md) |
 | **部署** | [go-k8s-deploy 设计](docs/部署/go-k8s-deploy设计.md)、[via-service 设计](docs/部署/go-k8s-deploy-via-service设计.md)、[via-api 设计](docs/部署/k8s-deploy-via-api设计.md) |
 | **存储** | [基于 NFS 的 PV/PVC 共享存储搭建](docs/存储/基于NFS的PV-PVC共享存储搭建.md) |
 | **工具** | [Go 运行时基础镜像构建](docs/工具/go运行时基础镜像构建.md) |
-| **流水线模板** | [go-cicd-pipeline 设计](docs/流水线模板/go-cicd-pipeline设计.md) |
+| **流水线模板** | [go-cicd-pipeline 设计](docs/流水线模板/go-cicd-pipeline设计.md)、[java-maven-package-deploy-pipeline 设计](docs/流水线模板/java-maven-package-deploy-pipeline设计.md)、[java-maven-sdk-deploy-pipeline 设计](docs/流水线模板/java-maven-sdk-deploy-pipeline设计.md) |
 
 ---
 

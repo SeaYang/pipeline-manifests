@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nexus-config
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: nexus-config
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+data:
+  # nexus3 maven 仓库根地址（不含仓库名）。
+  # maven-deploy 模板据此拼出 maven-releases / maven-snapshots 的上传地址：
+  #   ${NEXUS_MAVEN_URL}/maven-releases/   ${NEXUS_MAVEN_URL}/maven-snapshots/
+  # 迁移 nexus 时只改这里（settings.xml 的 mirror 地址需同步修改）。
+  NEXUS_MAVEN_URL: "http://192.168.10.134:8081/repository"

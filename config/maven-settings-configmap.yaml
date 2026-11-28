@@ -5,16 +5,23 @@ metadata:
   namespace: argo
   labels:
     app.kubernetes.io/name: maven-settings-configmap
-    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/version: "0.0.3"
     app.kubernetes.io/part-of: pipeline
 data:
-  # maven-build 任务模板的 settings.xml：
-  # - 依赖源走自建 nexus3 maven-public（group 仓，聚合 central 代理 + releases/snapshots 私有构件）。
+  # Maven 任务共用的 settings.xml（maven-build 拉依赖 / maven-deploy 发布构件）：
+  # - <mirrors>：依赖源走自建 nexus3 maven-public（group 仓，聚合 central 代理 + releases/snapshots 私有构件）。
   #   原因：集群 Pod 无法解析外网域名（maven.aliyun.com: Name or service not known，出网受限），
   #         nexus3 在内网 IP 上，Pod 直连无 DNS/外网依赖；maven-public 匿名可读（拉取无需认证）。
-  # - 阿里云源保留为注释备用（构建机等可出网环境用）；
-  # - SDK 构件发布（mvn deploy → maven-releases / maven-snapshots）的推送凭据见
-  #   docs/构建/maven-build设计.md 第九节仓库规划；模板侧零改动（挂载点与文件名不变）。
+  #   <mirror> 只作用于依赖解析，不会劫持 mvn deploy 的上传目标。
+  # - <profiles>：必须显式打开 central 的 <snapshots>。mirror 继承被镜像仓库的 enabled 策略，
+  #   而 Maven 内置 central 是 snapshots=false → mirror 变成"只含 releases"的仓库，
+  #   解析 *-SNAPSHOT 依赖时 Maven 连请求都不发，直接 "Could not find artifact …-SNAPSHOT"
+  #   （reactor 内 -am 走不到仓库，所以只有"单模块不带 -am、从私服拉 SNAPSHOT 依赖"时才暴露）。
+  # - <servers>：mvn deploy 上传构件到 maven-releases / maven-snapshots 的 Basic 认证。
+  #   <id> 必须与 maven-deploy 模板 -Dalt*DeploymentRepository=id::url 里的 id 严格一致，否则 401；
+  #   模板里写死为 maven-releases / maven-snapshots（平台约定，不做成入参），这里必须同名；上传地址的 host 来自 ConfigMap nexus-config。
+  #   ⚠️ 明文凭据进 git 仅适合学习/内网仓库；生产请改 Secret + 专用 deployment 账号 + SealedSecrets 等。
+  # - 阿里云源保留为注释备用（构建机等可出网环境用）。
   settings.xml: |
     <?xml version="1.0" encoding="UTF-8"?>
     <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
@@ -38,15 +45,42 @@ data:
         </mirror>
         -->
       </mirrors>
-      <!--
-      SDK 构件发布（mvn deploy）时放开（账号建议建在 Secret 而非明文 ConfigMap，
-      或使用 nexus 的 deployment 账号）：
+      <!-- 打开 central 的 snapshots，使 * 的 mirror（maven-public）对 SNAPSHOT 依赖也生效，见上方说明 -->
+      <profiles>
+        <profile>
+          <id>nexus-snapshots</id>
+          <repositories>
+            <repository>
+              <id>central</id>
+              <url>https://repo.maven.apache.org/maven2</url>
+              <releases><enabled>true</enabled></releases>
+              <snapshots><enabled>true</enabled></snapshots>
+            </repository>
+          </repositories>
+          <pluginRepositories>
+            <pluginRepository>
+              <id>central</id>
+              <url>https://repo.maven.apache.org/maven2</url>
+              <releases><enabled>true</enabled></releases>
+              <snapshots><enabled>true</enabled></snapshots>
+            </pluginRepository>
+          </pluginRepositories>
+        </profile>
+      </profiles>
+      <activeProfiles>
+        <activeProfile>nexus-snapshots</activeProfile>
+      </activeProfiles>
       <servers>
+        <!-- 与 maven-deploy 模板的 alt*DeploymentRepository id 一一对应 -->
         <server>
-          <id>nexus-maven-public</id>
-          <username>deployment</username>
-          <password>******</password>
+          <id>maven-releases</id>
+          <username>admin</username>
+          <password>admin</password>
+        </server>
+        <server>
+          <id>maven-snapshots</id>
+          <username>admin</username>
+          <password>admin</password>
         </server>
       </servers>
-      -->
     </settings>
