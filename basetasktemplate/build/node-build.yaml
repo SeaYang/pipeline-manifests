@@ -1,0 +1,239 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: node-build
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: node-build
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "Node 前端静态应用构建任务：装依赖（npm/yarn/pnpm 策略分发，源走 Nexus npm-group；yarn.lock 指向公网 npm registry 的 resolved 自动改道到 Nexus，其余 URL 原样保留）→ 执行构建脚本 → 校验 dist/index.html → 产物归集到共享 PVC（dist 子目录 + 依赖清单），输出 build-artifact-path 供下游打镜像/留档。lock 文件以声明的包管理器为准（缺失即失败，多余仅告警）。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: node-build
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  # 说明：父 Workflow 通过 templateRef 调用本模板时，Argo 不会带入这里的 volumes，
+  #       父流水线需在自身 spec.volumes 中声明同名卷（shared-data / npmrc）。
+  #       这里保留声明是为了：1) 文档化依赖；2) 支持独立测试。
+  volumes:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    - name: npmrc
+      configMap:
+        name: npmrc
+        items:
+          - key: .npmrc
+            path: .npmrc
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 1800
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            default: "node-build-demo"
+            description: "本次运行名称，用作产物输出目录的隔离前缀（避免并发构建互相覆盖）"
+          - name: build-workspace-path
+            default: "/shared-data/workspace/node-static-demo"
+            description: "git-sync 输出的源码工作区绝对路径（在共享 PVC 上）"
+          - name: build-context-path
+            default: "."
+            description: "构建子目录（相对工作区根，支持 monorepo 单包构建），默认仓库根"
+          - name: build-artifact-name
+            default: "node-static-demo"
+            description: "产物归档名（产物目录名），通常取 git-sync 的同名出参（= revision）"
+          - name: node-package-manager
+            default: "npm"
+            description: "包管理器：npm / yarn / pnpm。保留 node 前缀，与其他技术栈任务的同类参数区分"
+          - name: node-build-arguments
+            default: "build"
+            description: "构建脚本名（package.json scripts 的 key）；按环境构建的项目传 build:test / build:prod 等"
+          - name: node-build-dist-path
+            default: "./dist"
+            description: "构建产物目录（相对构建目录）；Vite/webpack 默认为 ./dist，CRA 默认为 ./build"
+          - name: node-build-image
+            default: "192.168.10.134:8082/node-ci:22.21.1"
+            description: "Node CI 构建镜像（dockerfile/node-ci 构建：官方完整版 node 自带 npm/yarn 1.22/corepack/git+编译链，外加 CI 工具层与 pnpm 回退版本）。多版本线靠换 tag 选择（镜像构建见 docs/构建/自定义镜像构建与推送指南.md）"
+      outputs:
+        parameters:
+          - name: build-artifact-path
+            valueFrom:
+              path: /tmp/build-artifact-path
+      script:
+        resources:
+          requests:
+            cpu: "0.5"
+            memory: "2Gi"
+          limits:
+            cpu: "2"
+            memory: "6Gi"
+        volumeMounts:
+          - mountPath: /shared-data/
+            name: shared-data
+          - mountPath: /npmrc
+            name: npmrc
+            readOnly: true
+        envFrom:
+          # 统一日志函数库（LOG_SH：颜色 + 时间戳），eval 后可用 info/warn/error
+          - configMapRef:
+              name: log-config
+        env:
+          - name: TZ
+            value: CST-8
+        image: "{{inputs.parameters.node-build-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ sh ]
+        source: |
+          set -eu
+          eval "$LOG_SH"
+
+          # ---------- 错误码（语义与 git-sync / go-build 等模板一致）----------
+          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（不支持的包管理器等）
+          readonly EXIT_BUILD_ERROR=110      # 构建失败（缺 lock、install/build 失败、产物校验不过）
+          readonly EXIT_EXTERNAL_ERROR=170   # 外部依赖错误（Nexus 不可达等）
+
+          # ---------- 入参 -> shell 变量 ----------
+          run_name="{{inputs.parameters.pipeline-run-name}}"
+          workspace="{{inputs.parameters.build-workspace-path}}"
+          context_path="{{inputs.parameters.build-context-path}}"
+          artifact_name="{{inputs.parameters.build-artifact-name}}"
+          pm="{{inputs.parameters.node-package-manager}}"
+          build_script="{{inputs.parameters.node-build-arguments}}"
+          dist_rel="{{inputs.parameters.node-build-dist-path}}"
+
+          # 产物归档根目录：平台内部约定（PVC 挂载点下），收敛为常量、不作为入参
+          readonly TARGET_ROOT="/shared-data/target"
+
+          # Node 构建（vue-tsc/webpack 等）吃内存，默认堆上限 4G；堆上限需低于容器 memory limit（6Gi），
+          # 为 esbuild/vue-tsc 的 native 内存留出余量，避免 OOMKilled。可用环境变量覆盖
+          export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=4096}"
+
+          # ---------- 1. 包管理器策略表：lock 文件与安装命令的唯一分发点 ----------
+          # 三个命令均为各自生态的可复现安装模式：严格按 lock 安装、不解析新版本、不更新 lock。
+          case "$pm" in
+            npm)  LOCK_FILE="package-lock.json"; INSTALL_CMD="npm ci" ;;
+            yarn) LOCK_FILE="yarn.lock";         INSTALL_CMD="yarn install --frozen-lockfile" ;;
+            pnpm) LOCK_FILE="pnpm-lock.yaml";    INSTALL_CMD="pnpm install --frozen-lockfile" ;;
+            *) error "不支持的包管理器: $pm（仅支持 npm / yarn / pnpm）"; exit "$EXIT_USER_ERROR" ;;
+          esac
+          info "包管理器: $pm（lock: $LOCK_FILE，安装命令: $INSTALL_CMD）"
+
+          # ---------- 2. .npmrc 生效：registry 指向 Nexus npm-group 内网代理 ----------
+          cp /npmrc/.npmrc "$HOME/.npmrc"
+          info ".npmrc 已生效：$(grep '^registry=' "$HOME/.npmrc")"
+
+          # ---------- 3. corepack：按 package.json 的 packageManager 字段激活对应版本 ----------
+          # 避免「CI 镜像里的 yarn/pnpm 版本与开发者本地不一致」；corepack 下载包管理器也走
+          # npm registry，显式指向内网代理避免直连外网。
+          export COREPACK_NPM_REGISTRY="$(sed -n 's/^registry=//p' "$HOME/.npmrc" | head -1)"
+          # corepack 为首选（按 packageManager 字段激活项目声明的版本）；失效时回退镜像
+          # 自带版本——node-ci 镜像对三种包管理器均有内置（npm/yarn 随 node 镜像，pnpm 为全局安装）
+          corepack enable 2>/dev/null || warn "corepack enable 失败（镜像未内置），回退到镜像自带的 $pm"
+
+          # ---------- 3.1 yarn classic 不读 .npmrc：补齐它自己的 registry 配置 ----------
+          # npm / pnpm 从 .npmrc 读 registry，yarn classic（v1）只认 .yarnrc / YARN_REGISTRY。
+          # 注意：这里只管「解析阶段」（yarn add / 无 lock 时解析版本）；按 lock 安装时
+          # yarn 对 resolved 里的完整 URL 原样请求、不会改写到此 registry，那一步见 4.1。
+          export YARN_REGISTRY="$COREPACK_NPM_REGISTRY"
+          export npm_config_registry="$COREPACK_NPM_REGISTRY"
+          info "registry: $COREPACK_NPM_REGISTRY（.npmrc + $YARN_REGISTRY）"
+
+          # ---------- 4. 进入构建目录，校验 package.json 与 lock 文件 ----------
+          build_dir="${workspace}/${context_path#./}"
+          cd "$build_dir"
+          if [ ! -f package.json ]; then
+            error "缺少 package.json: $build_dir（build-context-path 是否指对？）"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+          # lock 文件以声明的包管理器为准（严格映射），不做优先级猜测：
+          # 报错更精准，缓存/复现语义不失真。
+          if [ ! -f "$LOCK_FILE" ]; then
+            error "声明使用 $pm，但缺少 $LOCK_FILE（请在本地执行 $pm install 生成后提交）"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+          # 反向校验：存在"别人"的 lock 文件 → 警告（不强制失败，兼容历史仓库）
+          for f in package-lock.json yarn.lock pnpm-lock.yaml; do
+            if [ "$f" != "$LOCK_FILE" ] && [ -f "$f" ]; then
+              warn "检测到多余的 lock 文件 $f，与声明的包管理器 $pm 不符，建议删除"
+            fi
+          done
+
+          # ---------- 4.1 yarn.lock 公网 registry 改道：把公网 npm registry 前缀替换为 YARN_REGISTRY ----------
+          # yarn classic 把生成 lock 时的 registry 原样写进 resolved，且 --frozen-lockfile 安装阶段对该
+          # URL 原样请求、不受 YARN_REGISTRY 影响 → 内网 CI 直连公网 → ENOTFOUND。
+          # 只精确替换公网 npm registry（registry.yarnpkg.com / registry.npmjs.org）的整段前缀，
+          # 其余 URL（内网 Nexus、GitHub tarball、私有 registry、已是相对路径）一律原样保留——
+          # 不能砍 host 留路径：Nexus 的 /repository/npm-group/ 会被当成包路径导致 404。
+          # #sha1 校验保留，安全性不打折。npm / pnpm 的 lock 本身存相对路径，无需处理。
+          if [ "$pm" = "yarn" ]; then
+            registry="${COREPACK_NPM_REGISTRY%/}/"
+            hits="$(grep -c -E '^  resolved "https://registry\.(yarnpkg\.com|npmjs\.org)/' "$LOCK_FILE" || true)"
+            if [ "${hits:-0}" -gt 0 ]; then
+              warn "yarn.lock 有 $hits 处 resolved 指向公网 npm registry，改道到 $registry 后安装"
+              sed -i.bak -E \
+                -e "s|^(  resolved \")https://registry\.yarnpkg\.com/|\1${registry}|" \
+                -e "s|^(  resolved \")https://registry\.npmjs\.org/|\1${registry}|" \
+                "$LOCK_FILE" && rm -f "$LOCK_FILE.bak"
+            fi
+            # 其他公网 registry（如 npmmirror）或其他绝对 URL 不改写：内网可能不可达，但无法安全地
+            # 判断其路径结构与 Nexus 是否一致，交由用户决定；只告警提示。
+            others="$(grep -E '^  resolved "https?://' "$LOCK_FILE" \
+              | sed -E 's#^  resolved "(https?://[^/]+)/.*#\1#' | sort -u | tr '\n' ' ')"
+            if [ -n "$others" ]; then
+              warn "yarn.lock 仍含其他绝对 URL（$others），未改写；若内网不可达将安装失败"
+            fi
+          fi
+
+          # ---------- 5. 安装依赖（v1 全量走 Nexus 内网代理）----------
+          # 没有本地包缓存，--prefer-offline 无缓存可命中、无意义，不带；
+          # 瞬时网络抖动由 Argo 层面的 retryStrategy 兜底，不塞进脚本逻辑。
+          info "安装依赖: $INSTALL_CMD"
+          if ! $INSTALL_CMD; then
+            error "依赖安装失败（$INSTALL_CMD）"
+            # 精准定位：按 lock 安装时 yarn 对 resolved 原样请求，残留的绝对 URL host 即是嫌疑对象
+            left="$(grep -E '^  resolved "https?://' "$LOCK_FILE" \
+              | sed -E 's#^  resolved "(https?://[^/]+)/.*#\1#' | sort -u | tr '\n' ' ')"
+            if [ "$pm" = "yarn" ] && [ -n "$left" ]; then
+              error "yarn.lock 仍含绝对 URL: ${left}（内网可能不可达；公网 npm registry 已自动改道，其他需在源头处理）"
+            else
+              error "若大量包 404/超时，检查 Nexus npm-group 是否可用: $COREPACK_NPM_REGISTRY"
+            fi
+            exit "$EXIT_BUILD_ERROR"
+          fi
+
+          # ---------- 6. 执行构建脚本 ----------
+          info "执行构建: $pm run $build_script"
+          if ! "$pm" run "$build_script"; then
+            error "构建失败（$pm run $build_script）"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+
+          # ---------- 7. 产物校验与归集 ----------
+          dist_dir="${build_dir}/${dist_rel#./}"
+          if [ ! -d "$dist_dir" ]; then
+            error "构建产物目录不存在: $dist_dir（node-build-dist-path 是否指对？）"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+          # 本模板服务前端静态应用：没有 index.html 一定是构建出了问题，固定校验、不设开关
+          if [ ! -f "$dist_dir/index.html" ]; then
+            error "产物缺少 index.html: $dist_dir"
+            exit "$EXIT_BUILD_ERROR"
+          fi
+
+          # 归集结构：dist 收进子目录（镜像只 COPY dist/，依赖清单不进镜像、不经 nginx 暴露），
+          # package.json + lock 放产物根（留档追溯用）。
+          dest="${TARGET_ROOT}/${run_name}/${artifact_name}"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          cp -a "$dist_dir" "$dest/dist"
+          cp package.json "$LOCK_FILE" "$dest/"
+          info "产物已归集: $dest"
+
+          echo -n "$dest" > /tmp/build-artifact-path

@@ -1,0 +1,156 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: node-static-build-image
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: node-static-build-image
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "在上游 node-build 产出的 dist 基础上，用 buildctl（直连集群内 buildkitd）包装成 nginx 静态资源镜像，导出为 docker tar 落到共享 PVC，并把 tar 路径暴露给下游（push-image-nexus3）。只 COPY 产物根的 dist/ 子目录（依赖清单不进镜像）。本节点只做打包装镜像，不重新构建前端。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: node-static-build-image
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  # 说明：父 Workflow 需在自身 spec.volumes 中声明同名卷（shared-data / docker-config）。
+  volumes:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    # buildctl 拉私有基础镜像（nginx-static-base）的凭据：buildkitd 拉构建期镜像的凭据不由
+    # Pod imagePullSecrets 提供，而是由 buildctl 客户端读 $DOCKER_CONFIG/config.json 经
+    # build session 转发；dockerconfigjson 类型 Secret 内容恰为该格式。
+    - name: docker-config
+      secret:
+        secretName: nexus-registry-credentials
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 1800
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: pipeline-run-name
+            default: "node-build-demo"
+            description: "本次运行名称，用作镜像 tar 输出目录的隔离前缀"
+          - name: build-artifact-path
+            default: "/shared-data/target/node-build-demo/node-static-demo"
+            description: "上游 node-build 输出的产物根目录（在共享 PVC 上），其下须有 dist/ 子目录"
+          - name: build-image-name
+            default: "node-static-demo/dev"
+            description: "目标镜像 repo 名（不含 registry/端口），约定 app-name/env"
+          - name: build-image-tag
+            default: "0.0.1"
+            description: "目标镜像 tag，约定取 git-sync 的 revision（build-artifact-name 出参）"
+          - name: build-image-target-path
+            default: "/shared-data/image"
+            description: "镜像 tar 输出根目录（共享 PVC 上，每次 run 在其下建子目录隔离）"
+          - name: build-static-base-image-name
+            default: "192.168.10.134:8082/nginx-static-base:1.27-alpine-r2"
+            description: "nginx 静态资源基础镜像（dockerfile/nginx-static-base 构建，已预置 nginx.conf 骨架 + 模板渲染 entrypoint + /healthz）"
+          - name: buildkit-addr
+            default: "tcp://buildkitd:1234"
+            description: "buildkitd 远程监听地址（集群内需部署 buildkitd 的 Deployment+Service）"
+          - name: buildkit-image
+            default: "moby/buildkit:v0.31.1"
+            description: "buildctl 客户端镜像，需与 buildkitd 版本匹配；国内建议预加载后改 imagePullPolicy: Never"
+      outputs:
+        parameters:
+          - name: build-image-tar-path
+            valueFrom:
+              path: /tmp/build-image-tar-path
+      script:
+        resources:
+          requests:
+            cpu: "0.5"
+            memory: "512Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
+        volumeMounts:
+          - mountPath: /shared-data/
+            name: shared-data
+          - mountPath: /docker-config
+            name: docker-config
+            readOnly: true
+        envFrom:
+          - configMapRef:
+              name: log-config
+        env:
+          - name: TZ
+            value: CST-8
+          - name: DOCKER_CONFIG
+            value: /docker-config
+        image: "{{inputs.parameters.buildkit-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ sh ]
+        source: |
+          set -eu
+          eval "$LOG_SH"
+
+          readonly EXIT_USER_ERROR=100
+          readonly EXIT_BUILD_ERROR=110
+          readonly EXIT_EXTERNAL_ERROR=170
+
+          artifact_path="{{inputs.parameters.build-artifact-path}}"
+          image_name="{{inputs.parameters.build-image-name}}"
+          image_tag="{{inputs.parameters.build-image-tag}}"
+          image_target_path="{{inputs.parameters.build-image-target-path}}"
+          base_image="{{inputs.parameters.build-static-base-image-name}}"
+          buildkit_addr="{{inputs.parameters.buildkit-addr}}"
+          run_name="{{inputs.parameters.pipeline-run-name}}"
+
+          buildctl -v
+
+          # ---------- 1. 校验上游产物 ----------
+          if [ ! -d "${artifact_path}/dist" ]; then
+            error "上游产物缺少 dist/ 子目录: $artifact_path（请确认 node-build 是否成功）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          info "上游产物: ${artifact_path}/dist"
+
+          # ---------- 2. 准备构建上下文（最小化：只有 dist/ + Dockerfile）----------
+          ctx_dir="${image_target_path}/${run_name}/ctx"
+          rm -rf "$ctx_dir"
+          mkdir -p "$ctx_dir"
+          cp -a "${artifact_path}/dist" "${ctx_dir}/dist"
+
+          # ---------- 3. 生成 Dockerfile（极薄：FROM 基础镜像 + COPY dist）----------
+          cat > "${ctx_dir}/Dockerfile" <<EOF
+          # 由 node-static-build-image 自动生成：把已构建的 dist 包装成 nginx 静态镜像
+          # （nginx 配置/入口脚本/健康检查均已内建进基础镜像 nginx-static-base）。
+          FROM ${base_image}
+          COPY dist/ /usr/share/nginx/html/
+          EOF
+          info "生成的 Dockerfile："
+          sed 's/^/    /' "${ctx_dir}/Dockerfile"
+
+          # ---------- 4. 计算 tar 输出路径（镜像名含 / 时文件名替换为 -）----------
+          tar_dir="${image_target_path}/${run_name}"
+          mkdir -p "$tar_dir"
+          image_ref="${image_name}:${image_tag}"
+          image_file_name="${image_name//\//-}"
+          tar_path="${tar_dir}/${image_file_name}-${image_tag}.tar"
+
+          # ---------- 5. buildctl 构建并导出 docker tar ----------
+          info "开始构建镜像 ${image_ref} -> ${tar_path} ..."
+          if ! buildctl --addr "${buildkit_addr}" build \
+              --frontend dockerfile.v0 \
+              --local context="${ctx_dir}" \
+              --local dockerfile="${ctx_dir}" \
+              --progress=plain \
+              --output type=docker,name="${image_ref}",dest="${tar_path}"; then
+            error "镜像构建失败，常见原因：1) buildkitd 不可达（${buildkit_addr}）；2) 基础镜像 ${base_image} 拉取失败"
+            exit "$EXIT_EXTERNAL_ERROR"
+          fi
+
+          info "镜像 tar 已导出: ${tar_path}"
+          echo -n "$tar_path" > /tmp/build-image-tar-path

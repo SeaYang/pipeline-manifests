@@ -1,0 +1,15 @@
+# /api 反向代理（模式二注入点）：仅当容器注入了 BACKEND_UPSTREAM 环境变量时由 entrypoint 渲染。
+# BACKEND_UPSTREAM 值形如 http://backend-svc:9000/ （结尾 / 表示转发时去掉 /api 前缀，
+# 与开发环境 Vite proxy 行为一致：/api/demo/list → http://backend-svc:9000/demo/list）。
+location /api/ {
+    proxy_pass ${BACKEND_UPSTREAM};
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+
+    # WebSocket 支持（日志流、终端等场景）
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+}

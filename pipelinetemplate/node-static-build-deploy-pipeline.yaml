@@ -1,0 +1,241 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: node-static-build-deploy-pipeline
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: node-static-build-deploy-pipeline
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "Node 前端静态应用 CICD 流水线（DAG）：git-sync 拉源码 → node-build 装依赖构建（npm/yarn/pnpm，源走 Nexus npm-group）→ 主链 node-static-build-image 打 nginx 镜像 → push-image-nexus3 推送 → k8s-deploy-via-api 部署；旁路 artifact-archive 打 zip → push-raw-nexus3 留档。单一制品版本（revision）贯穿全链。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: node-static-build-deploy-pipeline
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  # 拉取私有镜像（构建镜像、基础镜像）的凭据，workflow 级声明兜底所有 templateRef 子任务 Pod
+  imagePullSecrets:
+    - name: nexus-registry-credentials
+  entrypoint: main
+  # 卷声明：templateRef 调用子任务时 Argo 不带入子模板 spec.volumes，
+  #         父流水线必须在自身 spec.volumes 声明全部同名卷。
+  volumes:
+    # 共享存储 PVC（基于 NFS）：源码工作区、产物、镜像 tar 全走这里
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+    # GitLab SSH 凭据（见 secrets/gitlab-ssh-secret.yaml）
+    - name: gitlab-ssh
+      secret:
+        secretName: gitlab-ssh-secret
+    # npm 下载源配置（见 config/npmrc-configmap.yaml，registry 指向 Nexus npm-group）
+    - name: npmrc
+      configMap:
+        name: npmrc
+        items:
+          - key: .npmrc
+            path: .npmrc
+    # buildctl 拉私有基础镜像的凭据（见 basetasktemplate/build/node-static-build-image.yaml 注释）
+    - name: docker-config
+      secret:
+        secretName: nexus-registry-credentials
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+  arguments:
+    parameters:
+      # ======================== 源码（必填）================================
+      - name: app-name
+        value: "node-static-demo"
+        description: "应用唯一标识（git-sync 缓存/锁命名前缀、镜像 repo 名前缀，须 DNS-1123）"
+      - name: git-url
+        value: "git@gitlab.com:SeaYang2/node-static-demo.git"
+        description: "Git 仓库 SSH URL"
+      - name: git-branch
+        value: "main"
+        description: "目标分支（自测三分支：demo-npm / demo-yarn / demo-pnpm）"
+      - name: env
+        value: "dev"
+        description: "环境标识（dev/test/prod），参与镜像 repo 名（app-name/env）与留档路径"
+      # ======================== 构建（可选）================================
+      - name: build-context-path
+        value: "."
+        description: "构建子目录（相对仓库根，monorepo 单包构建用），默认仓库根"
+      - name: node-package-manager
+        value: "npm"
+        description: "包管理器：npm / yarn / pnpm"
+      - name: node-build-arguments
+        value: "build"
+        description: "构建脚本名；按环境构建的项目传 build:test / build:prod 等"
+      - name: node-build-dist-path
+        value: "./dist"
+        description: "构建产物目录（相对构建目录）"
+      - name: node-build-image
+        value: "192.168.10.134:8082/node-ci:22.21.1"
+        description: "Node CI 构建镜像（node-ci:<版本>，多版本线靠换 tag 选择）"
+      - name: build-static-base-image-name
+        value: "192.168.10.134:8082/nginx-static-base:1.27-alpine-r2"
+        description: "nginx 静态资源基础镜像"
+      # ======================== 部署 =====================================
+      # 只声明与部署模板默认值不同的参数。namespace / replicas / health-path 等沿用模板
+      # 默认值（argo / 2 / /healthz），与前端场景一致，不在此重复声明透传。
+      # container/service port 必须显式传：模板默认 9000 面向 go 服务，与 nginx 监听的 80 不匹配，
+      # 不传则 readinessProbe 永不通过、availableReplicas 恒为 0。
+      - name: deploy-container-port
+        value: "80"
+        description: "容器端口（nginx 监听 80；readinessProbe/livenessProbe 也打此端口）"
+      - name: deploy-service-port
+        value: "80"
+        description: "ClusterIP Service 端口"
+  templates:
+    - name: main
+      nodeSelector:
+        kubernetes.io/os: linux
+      dag:
+        tasks:
+          # ============ 1. 拉源码 + 算 revision ============
+          - name: git-sync
+            templateRef:
+              name: git-sync
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                - name: env
+                  value: "{{workflow.parameters.env}}"
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: git-url
+                  value: "{{workflow.parameters.git-url}}"
+                - name: git-branch
+                  value: "{{workflow.parameters.git-branch}}"
+
+          # ============ 2. 装依赖 + 构建 + 产物归集 ============
+          - name: node-build
+            depends: git-sync
+            templateRef:
+              name: node-build
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: build-workspace-path
+                  value: "{{tasks.git-sync.outputs.parameters.build-workspace-path}}"
+                - name: build-context-path
+                  value: "{{workflow.parameters.build-context-path}}"
+                # 产物名 = git-sync 的 revision（时间戳.分支.short），上游算出、下游直接用
+                - name: build-artifact-name
+                  value: "{{tasks.git-sync.outputs.parameters.build-artifact-name}}"
+                - name: node-package-manager
+                  value: "{{workflow.parameters.node-package-manager}}"
+                - name: node-build-arguments
+                  value: "{{workflow.parameters.node-build-arguments}}"
+                - name: node-build-dist-path
+                  value: "{{workflow.parameters.node-build-dist-path}}"
+                - name: node-build-image
+                  value: "{{workflow.parameters.node-build-image}}"
+
+          # ============ 3. 打 nginx 静态镜像（主链）============
+          - name: node-static-build-image
+            depends: node-build
+            templateRef:
+              name: node-static-build-image
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: build-artifact-path
+                  value: "{{tasks.node-build.outputs.parameters.build-artifact-path}}"
+                - name: build-image-name
+                  value: "{{workflow.parameters.app-name}}/{{workflow.parameters.env}}"
+                # 镜像 tag 复用 revision：唯一、可追溯、各节点所见一致
+                - name: build-image-tag
+                  value: "{{tasks.git-sync.outputs.parameters.build-artifact-name}}"
+                - name: build-static-base-image-name
+                  value: "{{workflow.parameters.build-static-base-image-name}}"
+
+          # ============ 4. 推送镜像到 nexus3（主链）============
+          - name: push-image-nexus3
+            depends: node-static-build-image
+            templateRef:
+              name: push-image-nexus3
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: build-image-tar-path
+                  value: "{{tasks.node-static-build-image.outputs.parameters.build-image-tar-path}}"
+                - name: nexus-repo-name
+                  value: "{{workflow.parameters.app-name}}/{{workflow.parameters.env}}"
+                - name: nexus-image-tag
+                  value: "{{tasks.git-sync.outputs.parameters.build-artifact-name}}"
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                - name: env
+                  value: "{{workflow.parameters.env}}"
+                - name: git-branch
+                  value: "{{workflow.parameters.git-branch}}"
+                - name: git-commit-id
+                  value: "{{tasks.git-sync.outputs.parameters.git-commit-id}}"
+
+          # ============ 2'. 产物 zip 留档（旁路，与主链并行）============
+          - name: artifact-archive
+            depends: node-build
+            templateRef:
+              name: artifact-archive
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: build-artifact-path
+                  value: "{{tasks.node-build.outputs.parameters.build-artifact-path}}"
+
+          - name: push-raw-nexus3
+            depends: artifact-archive
+            templateRef:
+              name: push-raw-nexus3
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: pipeline-run-name
+                  value: "{{workflow.name}}"
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                - name: env
+                  value: "{{workflow.parameters.env}}"
+                - name: git-branch
+                  value: "{{workflow.parameters.git-branch}}"
+                - name: git-commit-id
+                  value: "{{tasks.git-sync.outputs.parameters.git-commit-id}}"
+                - name: build-artifact-path
+                  value: "{{tasks.artifact-archive.outputs.parameters.build-artifact-archive-path}}"
+                - name: nexus-raw-repo
+                  value: "raw-hosted"
+                # 仓库内路径：app-name/env（脚本自动拼上文件名，与镜像制品路径结构一致）
+                - name: nexus-raw-repo-path
+                  value: "{{workflow.parameters.app-name}}/{{workflow.parameters.env}}"
+
+          # ============ 5. 部署到 k8s（确保镜像与留档都完成后才部署）============
+          - name: k8s-deploy-via-api
+            depends: push-image-nexus3 && push-raw-nexus3
+            templateRef:
+              name: k8s-deploy-via-api
+              template: entrypoint
+            arguments:
+              parameters:
+                - name: image-ref
+                  value: "{{tasks.push-image-nexus3.outputs.parameters.nexus-image-ref}}"
+                - name: app-name
+                  value: "{{workflow.parameters.app-name}}"
+                - name: deploy-container-port
+                  value: "{{workflow.parameters.deploy-container-port}}"
+                - name: deploy-service-port
+                  value: "{{workflow.parameters.deploy-service-port}}"
+                - name: field-manager
+                  value: "node-static-deploy"

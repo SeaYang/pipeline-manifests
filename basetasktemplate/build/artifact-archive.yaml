@@ -1,0 +1,81 @@
+apiVersion: argoproj.io/v1alpha1
+kind: WorkflowTemplate
+metadata:
+  name: artifact-archive
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: artifact-archive
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+    kubernetes.io/os: linux
+  annotations:
+    app.kubernetes.io/description: "把上游产物目录压缩为 zip（与目录同级的兄弟文件），供 push-raw-nexus3 留档上传。产物根包含 dist/ + package.json + lock 文件，留档 zip 即完整构建证据链。"
+spec:
+  workflowMetadata:
+    labels:
+      app.kubernetes.io/name: artifact-archive
+      app.kubernetes.io/part-of: pipeline
+  serviceAccountName: argo
+  entrypoint: entrypoint
+  # 说明：父 Workflow 需在自身 spec.volumes 中声明同名卷（shared-data）。
+  volumes:
+    - name: shared-data
+      persistentVolumeClaim:
+        claimName: nfs-pvc
+  templates:
+    - name: entrypoint
+      activeDeadlineSeconds: 900
+      nodeSelector:
+        kubernetes.io/os: linux
+      inputs:
+        parameters:
+          - name: build-artifact-path
+            default: "/shared-data/target/node-build-demo/node-static-demo"
+            description: "待压缩的产物目录绝对路径（在共享 PVC 上）"
+          - name: archive-image
+            default: "yangtu/cix:0.1.2"
+            description: "提供 zip 的镜像（cix 基于 alpine，已装 zip/jq/curl/coreutils 等）；换镜像需确认含 zip"
+      outputs:
+        parameters:
+          - name: build-artifact-archive-path
+            valueFrom:
+              path: /tmp/build-artifact-archive-path
+      script:
+        resources:
+          requests:
+            cpu: "0.1"
+            memory: "256Mi"
+          limits:
+            cpu: "0.5"
+            memory: "512Mi"
+        volumeMounts:
+          - mountPath: /shared-data/
+            name: shared-data
+        envFrom:
+          - configMapRef:
+              name: log-config
+        env:
+          - name: TZ
+            value: CST-8
+        image: "{{inputs.parameters.archive-image}}"
+        imagePullPolicy: IfNotPresent
+        command: [ sh ]
+        source: |
+          set -eu
+          eval "$LOG_SH"
+
+          readonly EXIT_USER_ERROR=100
+          readonly EXIT_BUILD_ERROR=110
+
+          artifact_path="{{inputs.parameters.build-artifact-path}}"
+
+          command -v zip >/dev/null 2>&1 || { error "镜像内缺少 zip 命令（archive-image 需包含 zip）"; exit "$EXIT_USER_ERROR"; }
+          [ -d "$artifact_path" ] || { error "产物目录不存在: $artifact_path"; exit "$EXIT_USER_ERROR"; }
+
+          zip_path="${artifact_path}.zip"
+          rm -f "$zip_path"
+          info "压缩产物: $artifact_path -> $zip_path"
+          ( cd "$artifact_path" && zip -rq "$zip_path" . ) || { error "zip 压缩失败"; exit "$EXIT_BUILD_ERROR"; }
+
+          info "压缩完成: $zip_path（$(du -h "$zip_path" | cut -f1)）"
+          echo -n "$zip_path" > /tmp/build-artifact-archive-path

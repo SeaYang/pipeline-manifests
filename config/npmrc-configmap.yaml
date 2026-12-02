@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: npmrc
+  namespace: argo
+  labels:
+    app.kubernetes.io/name: npmrc
+    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/part-of: pipeline
+data:
+  # npm 生态通用配置（npm / pnpm 均读取 .npmrc；yarn classic 不读，由 node-build 模板
+  # 通过 YARN_REGISTRY 环境变量另行注入）。
+  # 只有下载源配置、没有凭据（内网 Nexus 匿名可读），故用 ConfigMap 而非 Secret。
+  # 前置：Nexus3 需已创建 npm-proxy / npm-group / raw-proxy-nodejs（要点见 7.1）。
+  .npmrc: |
+    registry=http://192.168.10.134:8081/repository/npm-group/
+    disturl=http://192.168.10.134:8081/repository/raw-proxy-nodejs/
+    nodejs_org_mirror=http://192.168.10.134:8081/repository/raw-proxy-nodejs/

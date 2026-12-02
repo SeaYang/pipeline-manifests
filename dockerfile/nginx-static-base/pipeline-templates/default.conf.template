@@ -1,0 +1,49 @@
+# 前端静态应用 server 块模板。仅 ${SERVER_NAME} 会被 entrypoint 白名单替换。
+server {
+    # 双栈监听显式写出：官方 10-listen-on-ipv6-by-default.sh 在本脚本之前运行、只改写官方自带的
+    # default.conf，之后被本模板渲染结果覆盖，故不能依赖它自动补 IPv6。
+    listen       80;
+    listen       [::]:80;
+    server_name  ${SERVER_NAME};
+    root   /usr/share/nginx/html;
+    index  index.html;
+
+    # 带 hash 的静态资源：长缓存（文件名含内容 hash，内容变则文件名变）
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        try_files $uri =404;
+    }
+
+    # 运行时前端配置：禁止缓存（环境变量改动须立即生效）
+    location = /config.js {
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+    }
+
+    # 入口 html：每次回源校验（它是所有 hash 资源的引用源，缓存旧入口 = 发版不生效）
+    location = /index.html {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+    }
+
+    # 健康检查（k8s readinessProbe）
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+
+    # 可选扩展配置挂接点：api-proxy.conf 等由 entrypoint 条件渲染到该目录。
+    # 必须经 server 块内 include 引入——裸 location 直接放 conf.d 是 http 上下文，nginx 启动即报错；
+    # glob 匹配不到文件时 include 不报错，未注入 BACKEND_UPSTREAM 时该目录为空、配置保持最小。
+    include /etc/nginx/pipeline-extra/*.conf;
+
+    # SPA history 路由：vue-router / react-router 没有这条，刷新二级路由直接 404
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
