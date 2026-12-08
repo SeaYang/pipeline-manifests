@@ -16,9 +16,16 @@ spec:
       app.kubernetes.io/name: go-cicd-pipeline
       app.kubernetes.io/part-of: pipeline
   serviceAccountName: argo
+  # 拉取私有镜像凭据（nexus3 docker-hosted 开了 Force basic authentication，匿名拉取被拒，报 no basic auth credentials）。
+  # workflow 级声明兜底所有 templateRef 子任务 Pod（含 go-build 的 golang-ci 构建镜像）；
+  # Secret 为 dockerconfigjson 类型（type=kubernetes.io/dockerconfigjson，含 Nexus 凭据），
+  # 需存在于 argo namespace。注意：该字段是 WorkflowSpec 级，不随 templateRef 传播到父 Workflow，
+  # 所以必须在这里声明（子模板 go-build 自身的 imagePullSecrets 只在独立运行时生效）。
+  imagePullSecrets:
+    - name: nexus-registry-credentials
   entrypoint: main
   # 卷声明：通过 templateRef 调用子任务时，Argo 不会带入子模板 spec.volumes 里的卷，
-  #           父流水线必须在自身 spec.volumes 中声明同名卷（shared-data / gitlab-ssh）。
+  #           父流水线必须在自身 spec.volumes 中声明同名卷（shared-data / gitlab-ssh / gitlab-netrc）。
   # k8s-deploy-via-api 不挂 PVC（用 in-cluster SA token + CA 认证），这里声明不影响它。
   volumes:
     # 共享存储 PVC（基于 NFS，搭建见 docs/存储/基于NFS的PV-PVC共享存储搭建.md）
@@ -29,6 +36,11 @@ spec:
     - name: gitlab-ssh
       secret:
         secretName: gitlab-ssh-secret
+    # GitLab HTTPS token（见 secrets/gitlab-netrc-secret.yaml）：go-build 拉私有模块的唯一认证方式。
+    # 根命名空间与多层 subgroup 下的模块都靠它，一份 .netrc 两侧通吃（go 的问路请求 + git 的 https 拉取）。
+    - name: gitlab-netrc
+      secret:
+        secretName: gitlab-netrc-secret
     # buildctl 拉私有基础镜像（go-runtime-base）的凭据：
     # go-build-image 模板内已声明同名卷并设 DOCKER_CONFIG（templateRef 不传播卷，此处兜底）。
     - name: docker-config
@@ -64,8 +76,8 @@ spec:
         value: "CGO_ENABLED=0"
         description: "编译环境变量前缀，默认禁用 CGO 做静态链接（运行镜像需匹配静态二进制）"
       - name: build-go-image
-        value: "golang:1.26.4-alpine"
-        description: "自带 Go 工具链的构建镜像"
+        value: "192.168.10.134:8082/golang-ci:1.26.4-alpine"
+        description: "自带 Go 工具链 + git 的构建镜像（官方 golang:*-alpine 没有 git，拉不了私有模块），见 dockerfile/golang-ci/"
   templates:
     - name: main
       dag:

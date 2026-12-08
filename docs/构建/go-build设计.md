@@ -1,6 +1,7 @@
 # go-build 技术设计
 
 > 清单文件：[go-build.yaml](../../basetasktemplate/build/go-build.yaml)
+> 私有模块与依赖缓存的完整设计见 [Go 私有模块设计](./go私有模块设计.md)（`.netrc` 认证、GOPRIVATE、GOMODCACHE 挂 PVC、Nexus go 代理）。本文只保留 go-build 的通用设计，涉及私有模块的细节以该文档为准。
 
 ---
 
@@ -26,7 +27,9 @@
 | **接口精简** | 只暴露必要入参，构建上下文、制品目录都有合理默认，关键项（镜像/工作区/制品名）之外零参即可用 |
 | **静态编译默认开启** | 默认 `CGO_ENABLED=0`，产出完全静态链接的二进制，可跑在极简镜像里 |
 | **可复现构建** | 默认 `-trimpath`，裁剪二进制里的源码绝对路径 |
-| **依赖代理公网兜底** | `GOPROXY` 用 `goproxy.cn` + `direct`，不依赖私有制品代理，开箱即用 |
+| **依赖代理** | `GOPROXY` 默认走 nexus3 `go-group`（代理 goproxy.cn，命中缓存不出外网），`direct` 兜底；地址由 ConfigMap `nexus-config` 的 `NEXUS_GO_URL` 提供 |
+| **私有模块** | 匹配 `build-go-private-patterns` 的模块用 `.netrc`（HTTPS token）直连 GitLab，根命名空间与多层 subgroup 都支持；凭证走 Secret 挂载，不进镜像 |
+| **依赖缓存** | `GOMODCACHE` 以 `subPath` 挂到 PVC，同一模块版本只拉一次，与 Maven 的 `maven-repository` 同一套路 |
 | **失败可定位** | 下载与编译分步，集中定义错误码，便于区分「依赖拉不下来」还是「代码编译不过」 |
 | **统一日志** | 日志函数（颜色+时间戳）由 ConfigMap `log-config` 统一注入（envFrom + `eval "$LOG_SH"`），独立运行前需先 apply `config/` |
 
@@ -80,11 +83,13 @@ flowchart TD
 | Argo Workflows | v3.4.8，部署于 `argo` 命名空间 | [argo-workflows搭建](../../环境搭建/argo-workflows/v3.4.8.md) |
 | 共享 PVC | `nfs-pvc`（RWX），挂载到 `/shared-data` | [NFS PV/PVC 搭建](../存储/基于NFS的PV-PVC共享存储搭建.md) |
 | 上游 git-sync | 提供源码快照与 `build-workspace-path`、`build-artifact-name` 等出参 | [git-sync设计](../代码/git-sync设计.md) |
-| 构建镜像 | 由入参 `build-go-image` 指定，自带 Go 工具链（如 `golang:1.22-alpine`） | 见 4.1 |
+| 构建镜像 | 由入参 `build-go-image` 指定，需自带 Go 工具链 **和 git**（默认 `192.168.10.134:8082/golang-ci:1.26.4-alpine`；官方 `golang:*-alpine` 没有 git） | 见 4.1 |
+| Secret `gitlab-netrc-secret` | 拉私有模块的 HTTPS token（`.netrc` 格式） | [Go 私有模块设计](./go私有模块设计.md)第九节 |
+| ConfigMap `nexus-config` | 提供 `NEXUS_GO_URL`（go 代理根地址） | `config/nexus-config.yaml` |
 
 ### 4.1 构建镜像
 
-与 [git-sync](../代码/git-sync设计.md) 使用固定基础镜像不同，本节点的镜像**由入参 `build-go-image` 决定**——因为不同项目需要不同的 Go 版本。镜像只需满足一个前提：自带 `go` 工具链（官方 `golang:*` 镜像即可）。脚本中的 `go env`、`go mod download`、`go build` 都依赖它。
+与 [git-sync](../代码/git-sync设计.md) 使用固定基础镜像不同，本节点的镜像**由入参 `build-go-image` 决定**——因为不同项目需要不同的 Go 版本。镜像需满足两个前提：自带 `go` 工具链，以及 **`git`**（私有模块直连 GitLab 时 go 要调用 git）。官方 `golang:*-alpine` 变体没有 git，所以默认用自建的 `golang-ci`（[dockerfile/golang-ci/1.26.4-alpine](../../dockerfile/golang-ci/1.26.4-alpine/Dockerfile)），见 [自定义镜像构建与推送指南](./自定义镜像构建与推送指南.md)。
 
 > 国内拉取 Docker Hub 镜像可能较慢，可通过镜像加速器拉取，或在 worker 上预加载镜像后把清单里的 `imagePullPolicy` 改为 `Never`。
 
@@ -99,7 +104,11 @@ flowchart TD
 | `build-context-path` | `.` | 否 | 构建上下文路径，即 Go 主包目录（含 `main` 函数）相对工作区的位置，默认根目录 |
 | `build-go-env` | `CGO_ENABLED=0` | 否 | 构建时的环境变量前缀，默认禁用 CGO 做静态链接；可改成带 `GOOS/GOARCH` 等 |
 | `build-artifact-name` | — | **是** | 产物二进制文件名（通常来自上游 git-sync 的同名出参，无扩展名） |
-| `build-go-image` | — | **是** | 构建容器镜像引用（自带 Go 工具链），如 `golang:1.22-alpine` |
+| `build-go-image` | `192.168.10.134:8082/golang-ci:1.26.4-alpine` | 否 | 构建容器镜像引用（Go 工具链 + git），见 4.1 |
+| `build-go-proxy` | `""` | 否 | GOPROXY 列表；留空用 `NEXUS_GO_URL/go-group,direct` |
+| `build-go-private-patterns` | `gitlab.com/SeaYang2/*,gitlab.com/go-libs2/*` | 否 | GOPRIVATE 模式列表；无私有模块传空字符串 |
+| `build-go-verify-sum` | `true` | 否 | 编译前 `go mod tidy -diff` 校验 go.mod/go.sum |
+| `build-mod-cache-dir` | `/shared-data/go-mod-cache` | 否 | GOMODCACHE 在 PVC 上的目录 |
 | `build-target-path` | `/shared-data/target` | 否 | **pv 中保存制品的根目录**（挂在共享 PVC 上，每次 run 在其下建子目录隔离） |
 
 > 三个必填项中，`build-workspace-path` 与 `build-artifact-name` 通常**直接取自上游 git-sync 的同名出参**，体现「上游算出来，下游直接用」的解耦；`build-go-image` 则由流水线/应用层显式指定。
@@ -123,14 +132,16 @@ flowchart TD
 ```mermaid
 flowchart TD
     A([开始]) --> B["go version 打印工具链版本"]
-    B --> C["go env -w 配置 GOPROXY=goproxy.cn,direct"]
+    B --> C["export GOPROXY / GOPRIVATE / GOTOOLCHAIN=local<br/>装载 .netrc（校验 machine）"]
     C --> D["cd 工作区 (build-workspace-path)"]
     D --> D1{"cd 成功?"}
     D1 -- "否" --> F1["exit 100: 工作区不存在"]
     D1 -- "是" --> E{"build-context-path<br/>是目录?"}
     E -- "否" --> F2["exit 100: 上下文不是目录"]
-    E -- "是" --> G["mkdir 产物目录<br/>(build-target-path/pipeline-run-name)"]
-    G --> H["go mod download 下载依赖"]
+    E -- "是" --> G["go mod tidy -diff 校验 go.mod/go.sum"]
+    G -- "有 diff" --> F5["exit 100: 本地 tidy 后提交"]
+    G -- "一致" --> G2["mkdir 产物目录 + 模块缓存目录"]
+    G2 --> H["go mod download 下载依赖<br/>（GOMODCACHE 命中则不访问远端）"]
     H -- "失败" --> F3["exit 170: 依赖下载失败"]
     H -- "成功" --> I["go build -trimpath ./{context}<br/>按目录编译"]
     I -- "失败" --> F4["exit 110: 编译失败"]
@@ -176,15 +187,19 @@ Go 默认会把编译机的源码绝对路径写进二进制（用于 panic 栈�
 1. **可复现构建**：不同机器上同样源码产出 bit-for-bit 一致的二进制；
 2. **安全**：不泄露构建机目录结构（CI 路径常含用户名、内部目录等敏感信息）。
 
-### 8.4 GOPROXY 只用公网代理
+### 8.4 GOPROXY / GOPRIVATE / .netrc
 
-脚本里 `go env -w GOPROXY=https://goproxy.cn,direct`：`goproxy.cn` 作主代理，`direct` 兜底直连 VCS。**不依赖任何私有制品代理**，开箱即用，适合内网无私有 Go 代理的环境。`go env -w` 把配置写入容器内 `GOENV` 文件，对本次脚本生效。
+脚本用 `export`（不落盘，Pod 每次新建）设置：
 
-> 若将来引入私有 module（公司域名），建议补 `go env -w GOPRIVATE=*.your-domain`，避免私有仓库路径被查询公网 sumdb。
+- `GOPROXY`：默认 `${NEXUS_GO_URL}/go-group,direct`。公共模块先走 nexus3 的 go (group)（成员 go-proxy 代理 goproxy.cn，命中缓存不再出外网），全部未命中再 `direct`。`NEXUS_GO_URL` 来自 ConfigMap `nexus-config`，迁移 Nexus 只改 ConfigMap。
+- `GOPRIVATE`：命中的私有模块跳过 GOPROXY 与 sumdb，直连 GitLab。**模式要精确**（`gitlab.com/<team>/*`，不要 `gitlab.com/*`），否则别人托管在 gitlab.com 上的公共仓库也会绕过代理缓存。
+- `.netrc`：从 Secret `gitlab-netrc-secret` 拷到 `/root/.netrc`（0600）。go 的问路请求（`?go-get=1`）和 git 的 https 拉取都读它，所以根命名空间与多层 subgroup 下的模块都能拉。脚本会校验 `.netrc` 里有对应 `GOPRIVATE` host 的 `machine` 条目，不匹配直接 100。
 
-### 8.5 暂不缓存依赖（不挂 /go/pkg/mod）
+为什么不能用 ssh：go 的问路请求由 go 自己发 HTTPS、不认识 ssh key；GitLab 对多层 subgroup 下私有项目的匿名问路返回错误仓库根。细节见 [Go 私有模块设计](./go私有模块设计.md) 3.4。
 
-当前版本**不挂载 `/go/pkg/mod`**，每次构建都重新 `go mod download`。取舍是：实现最简、不存在缓存膨胀与跨 run 缓存污染问题；代价是重复下载耗时。缓存复用作为后续演进项（见第十一节）。
+### 8.5 依赖缓存：GOMODCACHE 挂 PVC
+
+`/go/pkg/mod` 以 `subPath: go-mod-cache` 挂到共享 PVC（与 Maven 的 `maven-repository` 同一套路）。同一模块版本只向 GitLab / goproxy.cn 拉一次，对 GitLab 的压力从"每次构建 × 每个模块"降到"每个新版本一次"。缓存命中时 go 既不访问 GOPROXY 也不执行 git（实测见 [Go 私有模块设计](./go私有模块设计.md) 4.2）。清理暂不实施，容量预留 5 GB。
 
 ### 8.6 下载与编译分步
 
@@ -243,7 +258,11 @@ kubectl apply -f pvc/nfs-pvc.yaml
 # 2. 上游 git-sync 模板（提供 build-workspace-path、build-artifact-name 等出参）
 kubectl apply -f basetasktemplate/code/git-sync.yaml -n argo
 
-# 3. 构建镜像（如 golang:1.22-alpine，拉取或预加载）
+# 3. 构建镜像（golang-ci:1.26.4-alpine，构建/推送见 docs/构建/自定义镜像构建与推送指南.md）
+
+# 3.5 私有模块凭据与 go 代理配置（无私有模块可跳过 netrc）
+kubectl apply -f secrets/gitlab-netrc-secret.yaml -n argo
+kubectl apply -f config/nexus-config.yaml -n argo
 
 # 4. 部署本模板
 kubectl apply -f basetasktemplate/build/go-build.yaml -n argo
@@ -291,7 +310,7 @@ spec:
               - name: build-artifact-name
                 value: "{{tasks.sync.outputs.parameters.build-artifact-name}}"
               - name: build-go-image
-                value: golang:1.22-alpine
+                value: 192.168.10.134:8082/golang-ci:1.26.4-alpine
               - name: pipeline-run-name
                 value: "{{workflow.name}}"
 ```
@@ -304,12 +323,11 @@ spec:
 
 | 项 | 说明 |
 | --- | --- |
-| 依赖缓存 | 挂载 PVC 子路径到 `/go/pkg/mod`（GOMODCACHE），跨构建复用 module，大幅减少重复下载；需配套定期清理避免膨胀 |
+| 依赖缓存清理 | GOMODCACHE 已挂 PVC（见 8.5）；后期按 atime 清理旧版本（删前需 `chmod -R u+w`，目录只读） |
 | 构建缓存 | 挂载 `/root/.cache/go-build`（GOCACHE）到 PVC，增量编译提速 |
 | 缩体积 | `go build` 加 `-ldflags "-s -w"` 去符号表/调试信息（需改造为独立参数，见 8.8） |
 | 产物校验 | 编译后 `sha256sum` 写入 output，供下游校验完整性 |
-| 私有模块 | 引入私有 module 时补 `GOPRIVATE`，避免私有仓库路径泄漏到公网 sumdb |
-| 固定工具链 | `go env -w GOTOOLCHAIN=local`，避免 `go.mod` 中 `go 1.x` 触发自动下载新工具链导致构建不确定 |
+| 缓存 sumdb | Nexus 另建 raw (proxy) 指向 sum.golang.org，客户端 `GOSUMDB='sum.golang.org <raw仓库URL>'` |
 
 ---
 

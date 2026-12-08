@@ -44,7 +44,7 @@ pipeline-manifests/
 ├── secrets/                   # Secret 凭据
 ├── pvc/                       # NFS 共享存储 PV/PVC
 ├── rbac/                      # RBAC 权限配置（部署角色、metrics 读取）
-├── dockerfile/                # 运行时基础镜像 Dockerfile
+├── dockerfile/                # 自定义镜像 Dockerfile（运行时底座 + CI 构建容器）
 └── docs/                      # 设计文档
 ```
 
@@ -70,14 +70,14 @@ pipeline-manifests/
 
 ### config / secrets / pvc（基础设施配置）
 
-- **config/** — ConfigMap 配置：`pipeline-server-config`（pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传）、`nexus-config`（nexus3 maven 仓库根地址 `NEXUS_MAVEN_URL`，maven-deploy 通过 envFrom 注入后拼接上传地址）、`maven-settings-configmap`（Maven 任务共用的 settings.xml，subPath 挂载到 `/root/.m2/settings.xml`：mirror 指 maven-public，`<servers>` 为 deploy 上传凭证）、`log-config`（统一日志函数库 LOG_SH，颜色+时间戳，各任务 envFrom 注入后 `eval "$LOG_SH"` 使用）
-- **secrets/** — 凭据管理，包括 Git 仓库 SSH 私钥、Nexus3 登录凭据等
+- **config/** — ConfigMap 配置：`pipeline-server-config`（pipeline-server 后端地址，各任务通过 envFrom 注入用于制品信息回传）、`nexus-config`（nexus3 仓库根地址：`NEXUS_MAVEN_URL` 供 maven-deploy 拼接上传地址；`NEXUS_GO_URL` 供 go-build 拼 GOPROXY，均通过 envFrom 注入）、`maven-settings-configmap`（Maven 任务共用的 settings.xml，subPath 挂载到 `/root/.m2/settings.xml`：mirror 指 maven-public，`<servers>` 为 deploy 上传凭证）、`log-config`（统一日志函数库 LOG_SH，颜色+时间戳，各任务 envFrom 注入后 `eval "$LOG_SH"` 使用）
+- **secrets/** — 凭据管理，包括 Git 仓库 SSH 私钥（`gitlab-ssh-secret`，git-sync 拉主仓库）、GitLab HTTPS token（`gitlab-netrc-secret`，go-build 拉私有模块）、Nexus3 登录凭据等
 - **pvc/** — 基于 NFS 的共享存储 PV/PVC，跨 Pod 传递构建产物
 - **rbac/** — RBAC 权限配置，包括部署角色的 Role/RoleBinding（`deploy-role.yml`，供部署节点操作 K8s 资源）与 Argo Server 节点指标读取权限（`argo-server-node-metrics-reader.yml`）
 
 ### dockerfile（自定义镜像）
 
-存放自定义镜像的 Dockerfile（一个目录一个镜像 tag：`<镜像名>/<tag>/Dockerfile`）。运行时底座：`go-runtime-base/alpine-3.22`（Go 静态二进制）、`java-runtime-base/temurin-{8,17}`（Java JRE）；构建容器：`maven-ci/3.9.9-temurin-{8,17}`。构建/推送见 docs/构建/自定义镜像构建与推送指南.md。
+存放自定义镜像的 Dockerfile（一个目录一个镜像 tag：`<镜像名>/<tag>/Dockerfile`）。运行时底座：`go-runtime-base/alpine-3.22`（Go 静态二进制）、`java-runtime-base/temurin-{8,17}`（Java JRE）；构建容器：`maven-ci/3.9.9-temurin-{8,17}`、`golang-ci/1.26.4-alpine`（Go + git，官方 alpine 没有 git）。构建/推送见 docs/构建/自定义镜像构建与推送指南.md。
 
 ### testtemplate（测试模板）
 
@@ -88,7 +88,7 @@ pipeline-manifests/
 | 目录 | 文档 |
 |------|------|
 | **代码** | [git-sync 设计](docs/代码/git-sync设计.md) |
-| **构建** | [go-build 设计](docs/构建/go-build设计.md)、[maven-build 设计](docs/构建/maven-build设计.md)、[maven-deploy 设计](docs/构建/maven-deploy设计.md)、[镜像构建与推送设计](docs/构建/镜像构建与推送设计.md) |
+| **构建** | [go-build 设计](docs/构建/go-build设计.md)、[Go 私有模块设计](docs/构建/go私有模块设计.md)（.netrc 认证 / GOMODCACHE 挂 PVC / Nexus go 代理）、[maven-build 设计](docs/构建/maven-build设计.md)、[maven-deploy 设计](docs/构建/maven-deploy设计.md)、[镜像构建与推送设计](docs/构建/镜像构建与推送设计.md) |
 | **部署** | [go-k8s-deploy 设计](docs/部署/go-k8s-deploy设计.md)、[via-service 设计](docs/部署/go-k8s-deploy-via-service设计.md)、[via-api 设计](docs/部署/k8s-deploy-via-api设计.md) |
 | **存储** | [基于 NFS 的 PV/PVC 共享存储搭建](docs/存储/基于NFS的PV-PVC共享存储搭建.md) |
 | **工具** | [Go 运行时基础镜像构建](docs/工具/go运行时基础镜像构建.md) |
@@ -141,7 +141,7 @@ flowchart LR
 
 ```bash
 # Secret 凭据（按需修改其中的私钥/密码）
-kubectl apply -f secrets/
+kubectl apply -f secrets/   # 含 gitlab-netrc-secret（go 私有模块 token），使用前先填入真实 token
 
 # 共享存储
 kubectl apply -f pvc/

@@ -13,3 +13,6 @@ data:
   #   ${NEXUS_MAVEN_URL}/maven-releases/   ${NEXUS_MAVEN_URL}/maven-snapshots/
   # 迁移 nexus 时只改这里（settings.xml 的 mirror 地址需同步修改）。
   NEXUS_MAVEN_URL: "http://192.168.10.134:8081/repository"
+  # nexus3 go 仓库根地址（go (group)，成员 go-proxy → goproxy.cn）。
+  # go-build 据此拼出 GOPROXY：${NEXUS_GO_URL}/go-group,direct（build-go-proxy 入参留空时生效）。
+  NEXUS_GO_URL: "http://192.168.10.134:8081/repository"

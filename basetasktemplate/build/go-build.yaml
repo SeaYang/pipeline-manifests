@@ -5,17 +5,27 @@ metadata:
   namespace: argo
   labels:
     app.kubernetes.io/name: go-build
-    app.kubernetes.io/version: "0.0.1"
+    app.kubernetes.io/version: "0.0.2"
     app.kubernetes.io/part-of: pipeline
     kubernetes.io/os: linux
   annotations:
-    app.kubernetes.io/description: "在上游 git-sync 同步的源码基础上，用 Go 工具链容器把源码编译成静态二进制，落到共享 PVC，并把产物路径暴露给下游（制品上传 / 镜像构建）。"
+    app.kubernetes.io/description: "在上游 git-sync 同步的源码基础上，用 Go 工具链容器把源码编译成静态二进制，落到共享 PVC，并把产物路径暴露给下游（制品上传 / 镜像构建）。支持私有模块：匹配 build-go-private-patterns 的模块用 HTTPS token（.netrc）直连 GitLab，其余模块走 GOPROXY；模块缓存挂 PVC 跨构建复用。"
 spec:
   workflowMetadata:
     labels:
       app.kubernetes.io/name: go-build
       app.kubernetes.io/part-of: pipeline
   serviceAccountName: argo
+  # 拉取私有构建镜像（golang-ci）的凭据。
+  # 注意：imagePullSecrets 是 WorkflowSpec 级字段（spec 顶层），Template 层没有该字段，
+  #       写在 templates[] 里会被 API server 静默剪除（无效）。
+  # 背景：docker-hosted 开启 Force basic authentication（规避 Nexus 3.77+ 的 null:// bearer
+  #       bug，见 k8s-deploy-via-api.yaml），匿名拉取被拒（no basic auth credentials）。
+  # 生效范围：① 独立运行本模板（argo submit --from workflowtemplate/go-build）时由此处生效；
+  #           ② 流水线内被 templateRef 调用时——workflow 级字段不随 templateRef 传播到父 Workflow，
+  #              由父流水线 go-cicd-pipeline 的 spec.imagePullSecrets 兜底（父级对所有子任务 Pod 生效）。
+  imagePullSecrets:
+    - name: nexus-registry-credentials
   entrypoint: entrypoint
   # 声明本模板依赖的卷。
   # 说明：当父 Workflow 通过 templateRef 调用本模板时，Argo 不会自动带入这里的 volumes，
@@ -26,6 +36,11 @@ spec:
     - name: shared-data
       persistentVolumeClaim:
         claimName: nfs-pvc
+    # GitLab HTTPS 只读 token（见 secrets/gitlab-netrc-secret.yaml）：拉私有模块的唯一认证方式。
+    # 一份 .netrc 同时服务 go 的发现请求与 git 的 https 拉取，根命名空间与多层 subgroup 下的模块都支持。
+    - name: gitlab-netrc
+      secret:
+        secretName: gitlab-netrc-secret
   templates:
     - name: entrypoint
       activeDeadlineSeconds: 1800
@@ -53,11 +68,23 @@ spec:
             default: "go-web-demo"
             description: "产物二进制文件名（通常来自上游 git-sync 的同名出参，无扩展名）"
           - name: build-go-image
-            default: "golang:1.26.4-alpine"
-            description: "构建容器镜像引用（自带 Go 工具链），如 golang:1.26.4-alpine"
+            default: "192.168.10.134:8082/golang-ci:1.26.4-alpine"
+            description: "构建容器镜像引用（Go 工具链 + git；拉私有模块必需 git）。见 dockerfile/golang-ci/"
           - name: build-target-path
             default: "/shared-data/target"
             description: "pv 中保存制品的根目录（挂在共享 PVC 上，每次 run 在其下建子目录隔离）"
+          - name: build-go-proxy
+            default: ""
+            description: "GOPROXY 列表，留空则用 ConfigMap nexus-config 的 NEXUS_GO_URL 拼 ${NEXUS_GO_URL}/go-group,direct（公共模块先走 nexus3 的 go (group)，成员 go-proxy → goproxy.cn，命中缓存不再出外网；全部未命中再 direct 兜底）。无 Nexus 时可显式传 https://goproxy.cn,direct。匹配 build-go-private-patterns 的模块不经过这里"
+          - name: build-go-private-patterns
+            default: "gitlab.com/SeaYang2/*,gitlab.com/go-libs2/*"
+            description: "GOPRIVATE 模式列表（逗号分隔的 glob，匹配模块路径前缀）：命中的模块跳过 GOPROXY 与 sumdb、直连 GitLab，用 Secret gitlab-netrc-secret 的 HTTPS token 认证（见 secrets/gitlab-netrc-secret.yaml）。只写自己的私有仓库前缀，不要写 gitlab.com/*（否则别人托管在 gitlab.com 上的公共仓库也会绕过代理缓存）。无私有模块时留空字符串即可"
+          - name: build-go-verify-sum
+            default: "true"
+            description: "编译前是否执行 go mod tidy -diff 校验 go.mod/go.sum 与源码一致（Go 1.23+）。true 时 go.sum 缺失/过期直接失败，避免 go mod download 静默生成 go.sum 掩盖漏提交；排查问题时可临时设为 false"
+          - name: build-mod-cache-dir
+            default: "/shared-data/go-mod-cache"
+            description: "模块缓存（GOMODCACHE）在 PVC 上的目录，跨构建复用：同一模块版本只向 GitLab/goproxy 拉一次。不在 PVC 上时每次构建都会重新下载全部依赖"
       outputs:
         parameters:
           - name: build-artifact-path
@@ -75,15 +102,28 @@ spec:
           # 共享存储：读上游 git-sync 的源码、写编译产物。
           - mountPath: /shared-data/
             name: shared-data
+          # GitLab HTTPS token（由脚本拷贝为 /root/.netrc，权限 0600）。
+          - mountPath: /gitlab-netrc
+            name: gitlab-netrc
+            readOnly: true
+          # 模块缓存：PVC 上的固定目录挂到 GOMODCACHE，同一模块版本只拉一次。
+          # 用 subPath 而非整卷挂载：shared-data 已挂载在 /shared-data/，subPath 允许同卷挂到第二个路径。
+          - mountPath: /go/pkg/mod
+            subPath: go-mod-cache
+            name: shared-data
         envFrom:
           # 统一日志函数库（LOG_SH：颜色 + 时间戳），脚本开头 eval "$LOG_SH" 后即可用 info/error
           - configMapRef:
               name: log-config
+          # nexus3 go 仓库根地址 NEXUS_GO_URL（平台级配置，与 maven 的 NEXUS_MAVEN_URL 同一模式）
+          - configMapRef:
+              name: nexus-config
         env:
           # POSIX 时区格式（UTC+8），busybox date 直接解析，不依赖镜像内 tzdata 库
           - name: TZ
             value: CST-8
-        # 构建镜像由入参 build-go-image 决定（自带 Go 工具链，而非固定镜像）。
+        # 构建镜像由入参 build-go-image 决定（Go 工具链 + git，而非固定镜像）。
+        # 官方 golang:*-alpine 不带 git，无法直连拉私有模块，默认用自建的 golang-ci（见 dockerfile/golang-ci/）。
         # 国内拉取 Docker Hub 可能需要加速器，或在 worker 预加载后改 imagePullPolicy: Never。
         image: "{{inputs.parameters.build-go-image}}"
         imagePullPolicy: IfNotPresent
@@ -95,23 +135,87 @@ spec:
           eval "$LOG_SH"
 
           # ---------- 错误码（集中定义，便于上游区分错误类型）----------
-          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（工作区/上下文目录不存在等）
+          readonly EXIT_USER_ERROR=100       # 用户参数/配置错误（工作区/上下文目录不存在、go.sum 未提交等）
           readonly EXIT_BUILD_ERROR=110      # 编译失败（代码问题）
-          readonly EXIT_EXTERNAL_ERROR=170   # 外部依赖错误（依赖下载失败：GOPROXY/网络）
+          readonly EXIT_EXTERNAL_ERROR=170   # 外部依赖错误（依赖下载失败：GOPROXY/GitLab 凭证/网络）
+
+          # ---------- 入参 -> shell 变量 ----------
+          go_proxy="{{inputs.parameters.build-go-proxy}}"
+          # GOPROXY 未显式指定时回落到 ConfigMap nexus-config 的 NEXUS_GO_URL（迁移 Nexus 只改 ConfigMap）
+          if [ -z "$go_proxy" ]; then
+            if [ -z "${NEXUS_GO_URL:-}" ]; then
+              error "build-go-proxy 为空且 NEXUS_GO_URL 未注入，请检查 ConfigMap nexus-config 与 envFrom"
+              exit "$EXIT_USER_ERROR"
+            fi
+            go_proxy="${NEXUS_GO_URL%/}/go-group,direct"
+          fi
+          private_patterns="{{inputs.parameters.build-go-private-patterns}}"
+          verify_sum="{{inputs.parameters.build-go-verify-sum}}"
+          mod_cache_dir="{{inputs.parameters.build-mod-cache-dir}}"
 
           go version
+          # 镜像里必须有 git：私有模块落到 direct 时由 go 调用 git 拉取
+          if ! command -v git >/dev/null 2>&1; then
+            error "构建镜像缺少 git，无法拉取私有模块：请改用 golang-ci 镜像（dockerfile/golang-ci/）"
+            exit "$EXIT_USER_ERROR"
+          fi
+          git --version
 
-          # ---------- 1. 配置模块代理 GOPROXY ----------
-          # 暂不依赖私有 Artifactory，直接用公网代理 goproxy.cn，direct 兜底直连 VCS。
-          go env -w GOPROXY=https://goproxy.cn,direct
+          # ---------- 1. Go 环境配置（export 不落盘：Pod 每次新建，go env -w 写的文件反正会丢）----------
+          # GOTOOLCHAIN=local：go.mod 的 go 指令高于镜像 Go 版本时直接报错，而不是静默联网下载新工具链
+          export GOTOOLCHAIN=local
+          # GOPROXY：公共模块先走 nexus3 go-group（go-proxy 缓存 goproxy.cn），全部未命中再 direct
+          export GOPROXY="$go_proxy"
+          # GOPRIVATE：命中的私有模块跳过 GOPROXY 与 sumdb，直连 GitLab（GOPRIVATE 已隐含 GONOSUMDB）
+          # 不设的后果：内部模块路径会先被发到公共代理/sumdb 查询（路径泄露 + 404 校验失败）
+          export GOPRIVATE="$private_patterns"
+          # GOFLAGS=-mod=mod：允许 go 命令在需要时补全 go.sum（否则 -mod=readonly 下 tidy -diff 会先报缺条目）。
+          # "不许改 go.mod/go.sum"由下方 tidy -diff 校验保证，而不是靠 readonly。
+          export GOFLAGS="-mod=mod"
 
-          # ---------- 2. 进入工作区 ----------
+          # ---------- 2. 私有模块认证（.netrc 一份文件两侧通吃）----------
+          # 工具在镜像里，凭证只走 Secret 挂载，不进镜像层。
+          # go 的发现请求（?go-get=1，GOAUTH 默认 netrc）与 git 的 https 拉取（libcurl，git http.c 默认
+          # CURLOPT_NETRC=OPTIONAL）都读同一个 .netrc，所以不需要 insteadOf、不需要 credential helper。
+          # 发现请求带上 token 后，GitLab 对多层 subgroup 下的私有项目也返回正确的 go-import，
+          # 根命名空间与 subgroup 两种位置的模块用同一份配置，调用方不需要关心模块在哪一层。
+          # 为什么 subgroup 必须带 token 问路：匿名问路时 GitLab 对私有 subgroup 返回 subgroup 根
+          # （go-libs2/shared.git）这个错误地址；而根命名空间模块（如 SeaYang2/go-mod-lib）路径只有两段，
+          # go 问路失败后会猜 gitlab.com/<user>/<repo>.git，恰好就是真实仓库——所以"只配 ssh key 不配 netrc"
+          # 对根命名空间模块碰巧能用，对 subgroup 模块必失败。CI 里没有 ssh key，两种位置都只能靠 .netrc。
+          # 详见 docs/构建/go私有模块设计.md 3.4 / 3.5 / 附录 B。
+          if [ -z "$private_patterns" ]; then
+            warn "build-go-private-patterns 为空，无需私有模块认证，跳过 .netrc 装载"
+          else
+            if [ ! -f /gitlab-netrc/netrc ]; then
+              error "/gitlab-netrc/netrc 不存在：请确认 Secret gitlab-netrc-secret 已创建且 key 名为 netrc（见 secrets/gitlab-netrc-secret.yaml）"
+              exit "$EXIT_USER_ERROR"
+            fi
+            cp /gitlab-netrc/netrc /root/.netrc
+            chmod 600 /root/.netrc
+            # 从 GOPRIVATE 第一个模式里取 host（gitlab.com/team/* → gitlab.com），仅用于日志与一致性校验
+            netrc_host="${private_patterns%%,*}"
+            netrc_host="${netrc_host%%/*}"
+            netrc_host="${netrc_host#\*.}"
+            netrc_host="${netrc_host%%\**}"
+            # .netrc 的 machine 必须覆盖该 host，否则 go 的发现请求不带凭证 → subgroup 下解析失败 / 私有仓库 404。
+            # 在这里拦住，比等到 go mod download 报一个语义模糊的 404 再去猜要好。
+            if [ -z "$netrc_host" ] || ! grep -qE "^[[:space:]]*machine[[:space:]]+${netrc_host//./\\.}([[:space:]]|\$)" /root/.netrc; then
+              error "gitlab-netrc-secret 的 .netrc 里没有 machine ${netrc_host:-<空>} 条目，与 build-go-private-patterns=${private_patterns} 不匹配"
+              error "请在 .netrc 中添加：machine ${netrc_host} login <token-user> password <token>"
+              exit "$EXIT_USER_ERROR"
+            fi
+            info "私有模块认证：.netrc（machine ${netrc_host}）"
+          fi
+          git config --global --add safe.directory "*"
+
+          # ---------- 3. 进入工作区 ----------
           if ! cd "{{inputs.parameters.build-workspace-path}}"; then
             error "工作区目录不存在: {{inputs.parameters.build-workspace-path}}"
             exit "$EXIT_USER_ERROR"
           fi
 
-          # ---------- 3. 校验并进入构建命令执行目录（go.mod 所在目录）----------
+          # ---------- 4. 校验并进入构建命令执行目录（go.mod 所在目录）----------
           ctx="{{inputs.parameters.build-context-path}}"
           if [ ! -d "$ctx" ]; then
             error "构建命令执行目录不存在: $ctx"
@@ -119,22 +223,47 @@ spec:
           fi
           cd "$ctx"
           info "当前构建目录: $(pwd)"
+          if [ ! -f go.mod ]; then
+            error "当前目录没有 go.mod: $(pwd)（请检查 build-context-path 是否指向 go.mod 所在目录）"
+            exit "$EXIT_USER_ERROR"
+          fi
 
-          # ---------- 4. 准备产物输出目录 ----------
+          # ---------- 5. go.mod / go.sum 一致性校验（go.sum 必须入库）----------
+          # 为什么必须先校验再下载：实测 go mod download 在 go.sum 缺失时会静默生成 go.sum 并返回 0，
+          # 只有 go build 才会因缺 go.sum 失败。若只做"先 download 后 build"，"忘记提交 go.sum"就被悄悄掩盖了。
+          if [ "$verify_sum" = "true" ]; then
+            info "校验 go.mod / go.sum 与源码是否一致（go mod tidy -diff）..."
+            if ! tidy_diff=$(go mod tidy -diff 2>&1); then
+              error "go.mod / go.sum 与源码不一致，请在本地执行 go mod tidy 并提交 go.mod、go.sum："
+              printf '%s\n' "$tidy_diff" | sed 's/^/    /'
+              exit "$EXIT_USER_ERROR"
+            fi
+          fi
+
+          # ---------- 6. 准备产物输出目录与模块缓存目录 ----------
           # 产物路径用 pipeline-run-name 做前缀 → 并发隔离，多次 run 互不覆盖。
           build_artifact_path="{{inputs.parameters.build-target-path}}/{{inputs.parameters.pipeline-run-name}}/{{inputs.parameters.build-artifact-name}}"
           mkdir -p "$(dirname "$build_artifact_path")"
+          # 模块缓存目录（挂载点 /go/pkg/mod ↔ PVC 的 subPath go-mod-cache，二者是同一物理目录）
+          mkdir -p "$mod_cache_dir"
 
-          # ---------- 5. 下载依赖 ----------
+          # ---------- 7. 下载依赖（命中缓存则不访问任何远端）----------
           # 在构建命令执行目录（go.mod 所在目录）执行 go mod download。
           # 单独一步便于区分「依赖拉不下来」与「编译不过」。
-          info "下载 Go 模块依赖..."
+          # 缓存命中（GOMODCACHE 已有该版本的 .zip）时 go 不访问 GOPROXY 也不执行 git：
+          #   同一模块版本只向 GitLab / goproxy.cn 拉一次，对 GitLab 的压力从"每次构建×每个模块"降到"每个新版本一次"。
+          info "下载 Go 模块依赖（GOMODCACHE=${mod_cache_dir}）..."
           if ! go mod download; then
-            error "依赖下载失败，请检查 GOPROXY 配置或网络"
+            error "依赖下载失败，请检查："
+            error "  1) GOPROXY=${go_proxy} 是否可达"
+            error "  2) 私有模块：GOPRIVATE=${private_patterns}（.netrc 已装载且 machine 已校验）"
+            error "     报 404 / unauthorized → gitlab-netrc-secret 的 token 无 read_api/read_repository 权限或已过期"
+            error "     报 repository not found → 该模块不在 GOPRIVATE 内，走了代理被 404"
+            error "     报 unrecognized import path → token 对该模块无读权限，或 .netrc 的 machine 与模块路径 host 不一致"
             exit "$EXIT_EXTERNAL_ERROR"
           fi
 
-          # ---------- 6. 编译（核心）----------
+          # ---------- 8. 编译（核心）----------
           # build-go-env 作为环境变量前缀展开（默认 CGO_ENABLED=0 静态编译）；
           # -trimpath：裁剪源码绝对路径，利于可复现构建与安全；
           # -v：打印被编译的包名，便于 CI 日志阅读。
@@ -159,6 +288,6 @@ spec:
             exit "$EXIT_BUILD_ERROR"
           fi
 
-          # ---------- 7. 写出参 ----------
+          # ---------- 9. 写出参 ----------
           echo -n "$build_artifact_path" > /tmp/build-artifact-path
           info "go-build 完成，产物: $build_artifact_path"
